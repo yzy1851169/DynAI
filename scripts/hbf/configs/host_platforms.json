@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "default_platform": "hgx_h20_intel_8ch",
+  "unit_notes": "Primitive host-platform facts plus the derived rates the CPU overflow tier uses. Bandwidths are decimal bytes/second. The generator recomputes `derived` from the primitives and refuses to run when they disagree, so a hand-edited number cannot silently diverge. Host DRAM capacity is unlimited by default: the overflow study varies the link and DRAM bandwidth, not how much host memory exists. Set a byte value to re-enable the capacity check.",
+  "provenance_values": [
+    "OFFICIAL",
+    "SECONDARY_SOURCE",
+    "DERIVED",
+    "ASSUMED_SIMULATOR_VALUE"
+  ],
+  "platforms": {
+    "hgx_h20_intel_8ch": {
+      "display_name": "2-socket Xeon 5th Gen, 8ch DDR5-5600, PCIe Gen5 x16",
+      "sockets": 2,
+      "dram_channels_per_socket": 8,
+      "dram_mt_s": 5600,
+      "pcie_generation": 5,
+      "pcie_lanes": 16,
+      "host_dram_capacity_bytes_per_node": null,
+      "derived": {
+        "cpu_tier_read_bandwidth_Bps": 716800000000,
+        "cpu_link_read_bandwidth_Bps": 64000000000,
+        "dram_bytes_per_transfer": 8
+      },
+      "provenance": {
+        "sockets": "SECONDARY_SOURCE",
+        "dram_channels_per_socket": "SECONDARY_SOURCE",
+        "dram_mt_s": "SECONDARY_SOURCE",
+        "pcie_generation": "SECONDARY_SOURCE",
+        "pcie_lanes": "SECONDARY_SOURCE",
+        "host_dram_capacity_bytes_per_node": "NOT_APPLICABLE",
+        "cpu_tier_read_bandwidth_Bps": "DERIVED",
+        "cpu_link_read_bandwidth_Bps": "DERIVED"
+      },
+      "source": "Gigabyte H263-S62 / Supermicro SYS-821GE-TNHR class HGX 8-GPU platform spec pages; PCIe Gen5 x16 single-direction rate from the integrated controller datasheet"
+    },
+    "hgx_h20_intel_12ch": {
+      "display_name": "2-socket Xeon 5th Gen, 12ch DDR5-5600, PCIe Gen5 x16",
+      "sockets": 2,
+      "dram_channels_per_socket": 12,
+      "dram_mt_s": 5600,
+      "pcie_generation": 5,
+      "pcie_lanes": 16,
+      "host_dram_capacity_bytes_per_node": null,
+      "derived": {
+        "cpu_tier_read_bandwidth_Bps": 1075200000000,
+        "cpu_link_read_bandwidth_Bps": 64000000000,
+        "dram_bytes_per_transfer": 8
+      },
+      "provenance": {
+        "sockets": "SECONDARY_SOURCE",
+        "dram_channels_per_socket": "SECONDARY_SOURCE",
+        "dram_mt_s": "SECONDARY_SOURCE",
+        "pcie_generation": "SECONDARY_SOURCE",
+        "pcie_lanes": "SECONDARY_SOURCE",
+        "host_dram_capacity_bytes_per_node": "NOT_APPLICABLE",
+        "cpu_tier_read_bandwidth_Bps": "DERIVED",
+        "cpu_link_read_bandwidth_Bps": "DERIVED"
+      },
+      "source": "Same platform family with 12 DIMMs per socket (Lenovo SR675 V3 class); used as the DRAM-bandwidth upper bound"
+    }
+  }
+}

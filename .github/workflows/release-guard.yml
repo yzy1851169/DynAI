@@ -1,0 +1,87 @@
+name: Release Hygiene & Secret Guard
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  hygiene-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check forbidden paths, large files, and artifacts
+        run: |
+          set -euo pipefail
+          FAIL=0
+          for fp in .agents AGENTS.md .qoder .qoderignore docs/yzy papers results bin; do
+            if [ -e "$fp" ]; then
+              echo "::error::Forbidden path present in repository: $fp"
+              FAIL=1
+            fi
+          done
+
+          BIG_FILES=$(find . -path ./.git -prune -o -type f -size +5M -print | grep -vE '^\./(docs/images/SimAI_Arc\.png|ns-3-alibabacloud/simulation/src/lte/model/fading-traces/fading_trace_(EPA_3kmph|ETU_3kmph|EVA_60kmph)\.fad|aicb/download/AICB_v1\.0\.deb|aicb/results/visual_output/A100_example\.html|aicb/workload/physical/model_workload/G175B-M1-C03_GPT175B_megatron_tp8_pp16_mbs1\.csv)$' || true)
+          if [ -n "$BIG_FILES" ]; then
+            echo "::error::Files larger than 5MB found:"
+            echo "$BIG_FILES"
+            FAIL=1
+          fi
+
+          BAD_ARTS=$(find . -path ./.git -prune -o -type f \( -name "*.so" -o -name "*.o" -o -name "*.a" -o -name "*.parquet" -o -name "*.sqlite" -o -name "*.db" -o -name "*.log" \) -print)
+          if [ -n "$BAD_ARTS" ]; then
+            echo "::error::Disallowed build/data artifacts found:"
+            echo "$BAD_ARTS"
+            FAIL=1
+          fi
+
+          test -f LICENSE || { echo "::error::Missing LICENSE"; FAIL=1; }
+          test -f THIRD_PARTY_NOTICES.md || { echo "::error::Missing THIRD_PARTY_NOTICES.md"; FAIL=1; }
+          exit $FAIL
+
+      - name: Scan for private paths, internal hosts, and credentials
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          patterns = [
+              ("local_conda_home_path", re.compile(r"/home/[^/\s]+/\.conda/")),
+              ("local_file_uri", re.compile(r"file:///home/")),
+              ("private_key_header", re.compile(r"-----BEGIN (RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----")),
+              ("github_pat", re.compile(r"\b(ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,})\b")),
+              ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+              ("hf_token", re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")),
+              ("openai_key", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
+          ]
+          skip = {".github/workflows/release-guard.yml"}
+          hits = []
+          for dp, dns, fns in os.walk("."):
+              dns[:] = [d for d in dns if d != ".git"]
+              for fn in fns:
+                  full = os.path.join(dp, fn)
+                  rel = os.path.relpath(full, ".")
+                  if rel in skip or os.path.islink(full):
+                      continue
+                  try:
+                      with open(full, "rb") as f:
+                          head = f.read(8192)
+                          if b"\x00" in head:
+                              continue
+                          text = (head + f.read()).decode("utf-8", errors="ignore")
+                  except OSError:
+                      continue
+                  for ln, line in enumerate(text.splitlines(), 1):
+                      for name, pat in patterns:
+                          if pat.search(line):
+                              hits.append(f"{rel}:{ln} [{name}]")
+          if hits:
+              print("Hygiene scan failed:")
+              for h in hits[:30]:
+                  print(" -", h)
+              sys.exit(1)
+          print("Hygiene scan passed.")
+          PY

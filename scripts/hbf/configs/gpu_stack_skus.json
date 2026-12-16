@@ -1,0 +1,302 @@
+{
+  "schema_version": 1,
+  "default_sku": "h20_96g",
+  "unit_notes": "Capacities and per-GPU bandwidths are decimal GB / GBps (vendor convention). HBF stack capacity is specified separately in GiB. Per-stack capacity and bandwidth are DERIVED unless the vendor publishes per-stack numbers.",
+  "provenance_values": [
+    "OFFICIAL",
+    "SECONDARY_SOURCE",
+    "DERIVED",
+    "ESTIMATED",
+    "UNVERIFIED",
+    "NOT_APPLICABLE",
+    "ASSUMED_SIMULATOR_VALUE"
+  ],
+  "skus": {
+    "a40": {
+      "display_name": "NVIDIA A40",
+      "memory_type": "GDDR6",
+      "stacks_per_gpu": 0,
+      "stack_capacity_gb": null,
+      "physical_capacity_gb": 48,
+      "usable_capacity_gb": 45,
+      "gpu_bandwidth_gbps": 696,
+      "stack_bandwidth_gbps": null,
+      "stack_modelable": false,
+      "unavailable_reason": "NO_HBM_STACKS_GDDR6",
+      "source": "nvidia_gpu_hbm_stack_specs.md#2.1",
+      "provenance": {
+        "memory_type": "OFFICIAL",
+        "stacks": "OFFICIAL",
+        "stack_capacity": "NOT_APPLICABLE",
+        "physical_capacity": "OFFICIAL",
+        "usable_capacity": "ASSUMED_SIMULATOR_VALUE",
+        "gpu_bandwidth": "OFFICIAL",
+        "stack_bandwidth": "NOT_APPLICABLE"
+      }
+    },
+    "a100_pcie": {
+      "display_name": "NVIDIA A100 80GB PCIe",
+      "memory_type": "HBM2e",
+      "stacks_per_gpu": 5,
+      "stack_capacity_gb": 16,
+      "physical_capacity_gb": 80,
+      "usable_capacity_gb": 80,
+      "gpu_bandwidth_gbps": 1935,
+      "stack_bandwidth_gbps": 387,
+      "stack_modelable": true,
+      "unavailable_reason": null,
+      "source": "nvidia_gpu_hbm_stack_specs.md#2.2",
+      "provenance": {
+        "memory_type": "OFFICIAL",
+        "stacks": "OFFICIAL",
+        "stack_capacity": "DERIVED",
+        "physical_capacity": "OFFICIAL",
+        "usable_capacity": "OFFICIAL",
+        "gpu_bandwidth": "OFFICIAL",
+        "stack_bandwidth": "DERIVED"
+      }
+    },
+    "a100_sxm": {
+      "display_name": "NVIDIA A100 80GB SXM",
+      "memory_type": "HBM2e",
+      "stacks_per_gpu": 5,
+      "stack_capacity_gb": 16,
+      "physical_capacity_gb": 80,
+      "usable_capacity_gb": 80,
+      "gpu_bandwidth_gbps": 2039,
+      "stack_bandwidth_gbps": 407.8,
+      "stack_modelable": true,
+      "unavailable_reason": null,
+      "source": "nvidia_gpu_hbm_stack_specs.md#2.2",
+      "provenance": {
+        "memory_type": "OFFICIAL",
+        "stacks": "OFFICIAL",
+        "stack_capacity": "DERIVED",
+        "physical_capacity": "OFFICIAL",
+        "usable_capacity": "OFFICIAL",
+        "gpu_bandwidth": "OFFICIAL",
+        "stack_bandwidth": "DERIVED"
+      }
+    },
+    "h100_pcie": {
+      "display_name": "NVIDIA H100 80GB PCIe",
+      "memory_type": "HBM2e",
+      "stacks_per_gpu": 5,
+      "stack_capacity_gb": 16,
+      "physical_capacity_gb": 80,
+      "usable_capacity_gb": 80,
+      "gpu_bandwidth_gbps": 2000,
+      "stack_bandwidth_gbps": 400,
+      "stack_modelable": true,
+      "unavailable_reason": null,
+      "source": "nvidia_gpu_hbm_stack_specs.md#2.3",
+      "provenance": {
+        "memory_type": "OFFICIAL",
+        "stacks": "OFFICIAL",
+        "stack_capacity": "DERIVED",
+        "physical_capacity": "OFFICIAL",
+        "usable_capacity": "OFFICIAL",
+        "gpu_bandwidth": "ESTIMATED",
+        "stack_bandwidth": "DERIVED"
+      }
+    },
+    "h100_sxm": {
+      "display_name": "NVIDIA H100 80GB SXM5",
+      "memory_type": "HBM3",
+      "stacks_per_gpu": 5,
+      "stack_capacity_gb": 16,
+      "physical_capacity_gb": 80,
+      "usable_capacity_gb": 80,
+      "gpu_bandwidth_gbps": 3350,
+      "stack_bandwidth_gbps": 670,
+      "stack_modelable": true,
+      "unavailable_reason": null,
+      "source": "nvidia_gpu_hbm_stack_specs.md#2.3",
+      "provenance": {
+        "memory_type": "OFFICIAL",
+        "stacks": "OFFICIAL",
+        "stack_capacity": "DERIVED",
+        "physical_capacity": "OFFICIAL",
+        "usable_capacity": "OFFICIAL",
+        "gpu_bandwidth": "OFFICIAL",
+        "stack_bandwidth": "DERIVED"
+      }
+    },
+    "h800_sxm": {
+      "display_name": "NVIDIA H800 80GB SXM5",
+      "memory_type": "HBM3",
+      "stacks_per_gpu": 5,
+      "stack_capacity_gb": 16,
+      "physical_capacity_gb": 80,
+      "usable_capacity_gb": 80,
+      "gpu_bandwidth_gbps": 3350,
+      "stack_bandwidth_gbps": 670,
+      "stack_modelable": true,
+      "unavailable_reason": null,
+      "source": "nvidia_gpu_hbm_stack_specs.md#2.4",
+      "provenance": {
+        "memory_type": "SECONDARY_SOURCE",
+        "stacks": "ESTIMATED",
+        "stack_capacity": "DERIVED",
+        "physical_capacity": "OFFICIAL",
+        "usable_capacity": "OFFICIAL",
+        "gpu_bandwidth": "ESTIMATED",
+        "stack_bandwidth": "DERIVED"
+      }
+    },
+    "h20_96g": {
+      "display_name": "NVIDIA H20 SXM5 96GB",
+      "memory_type": "HBM3",
+      "stacks_per_gpu": 6,
+      "stack_capacity_gb": 16,
+      "physical_capacity_gb": 96,
+      "usable_capacity_gb": 96,
+      "gpu_bandwidth_gbps": 4000,
+      "stack_bandwidth_gbps": null,
+      "stack_modelable": true,
+      "unavailable_reason": null,
+      "source": "nvidia_gpu_hbm_stack_specs.md#2.5",
+      "provenance": {
+        "memory_type": "SECONDARY_SOURCE",
+        "stacks": "SECONDARY_SOURCE",
+        "stack_capacity": "DERIVED",
+        "physical_capacity": "OFFICIAL",
+        "usable_capacity": "OFFICIAL",
+        "gpu_bandwidth": "SECONDARY_SOURCE",
+        "stack_bandwidth": "DERIVED"
+      }
+    },
+    "h20_141g": {
+      "display_name": "NVIDIA H20 SXM5 141GB",
+      "memory_type": "HBM3e",
+      "stacks_per_gpu": 6,
+      "stack_capacity_gb": 24,
+      "physical_capacity_gb": 144,
+      "usable_capacity_gb": 141,
+      "gpu_bandwidth_gbps": 4000,
+      "stack_bandwidth_gbps": null,
+      "stack_modelable": true,
+      "unavailable_reason": null,
+      "source": "nvidia_gpu_hbm_stack_specs.md#2.5 (estimated layout: 6 x 24 GB HBM3e, H20-family 4.0 TB/s)",
+      "provenance": {
+        "memory_type": "ESTIMATED",
+        "stacks": "ESTIMATED",
+        "stack_capacity": "ESTIMATED",
+        "physical_capacity": "ESTIMATED",
+        "usable_capacity": "OFFICIAL",
+        "gpu_bandwidth": "ESTIMATED",
+        "stack_bandwidth": "DERIVED"
+      }
+    },
+    "b200": {
+      "display_name": "NVIDIA B200 SXM6",
+      "memory_type": "HBM3e",
+      "stacks_per_gpu": 8,
+      "stack_capacity_gb": 24,
+      "physical_capacity_gb": 192,
+      "usable_capacity_gb": 180,
+      "gpu_bandwidth_gbps": 8000,
+      "stack_bandwidth_gbps": 1000,
+      "stack_modelable": true,
+      "unavailable_reason": null,
+      "source": "nvidia_gpu_hbm_stack_specs.md#2.6",
+      "provenance": {
+        "memory_type": "OFFICIAL",
+        "stacks": "OFFICIAL",
+        "stack_capacity": "DERIVED",
+        "physical_capacity": "DERIVED",
+        "usable_capacity": "OFFICIAL",
+        "gpu_bandwidth": "OFFICIAL",
+        "stack_bandwidth": "DERIVED"
+      }
+    },
+    "hbm3_12hi": {
+      "display_name": "HBM3 12-Hi representative (24 GB/stack)",
+      "memory_type": "HBM3",
+      "stacks_per_gpu": 6,
+      "stack_capacity_gb": 24,
+      "physical_capacity_gb": 144,
+      "usable_capacity_gb": 144,
+      "gpu_bandwidth_gbps": 4915.2,
+      "stack_bandwidth_gbps": 819.2,
+      "stack_modelable": true,
+      "unavailable_reason": null,
+      "source": "HBM3_HBM3E_HBM4_HBM4E_规格对比.md#3",
+      "provenance": {
+        "memory_type": "SECONDARY_SOURCE",
+        "stacks": "ASSUMED_SIMULATOR_VALUE",
+        "stack_capacity": "SECONDARY_SOURCE",
+        "physical_capacity": "DERIVED",
+        "usable_capacity": "ASSUMED_SIMULATOR_VALUE",
+        "gpu_bandwidth": "DERIVED",
+        "stack_bandwidth": "SECONDARY_SOURCE"
+      }
+    },
+    "hbm3e_12hi": {
+      "display_name": "HBM3E 12-Hi representative (36 GB/stack)",
+      "memory_type": "HBM3E",
+      "stacks_per_gpu": 6,
+      "stack_capacity_gb": 36,
+      "physical_capacity_gb": 216,
+      "usable_capacity_gb": 216,
+      "gpu_bandwidth_gbps": 7372.8,
+      "stack_bandwidth_gbps": 1228.8,
+      "stack_modelable": true,
+      "unavailable_reason": null,
+      "source": "HBM3_HBM3E_HBM4_HBM4E_规格对比.md#3",
+      "provenance": {
+        "memory_type": "SECONDARY_SOURCE",
+        "stacks": "ASSUMED_SIMULATOR_VALUE",
+        "stack_capacity": "SECONDARY_SOURCE",
+        "physical_capacity": "DERIVED",
+        "usable_capacity": "ASSUMED_SIMULATOR_VALUE",
+        "gpu_bandwidth": "DERIVED",
+        "stack_bandwidth": "SECONDARY_SOURCE"
+      }
+    },
+    "hbm4_12hi": {
+      "display_name": "HBM4 12-Hi representative (36 GB/stack, 11 Gbps modeling point)",
+      "memory_type": "HBM4",
+      "stacks_per_gpu": 6,
+      "stack_capacity_gb": 36,
+      "physical_capacity_gb": 216,
+      "usable_capacity_gb": 216,
+      "gpu_bandwidth_gbps": 16896,
+      "stack_bandwidth_gbps": 2816,
+      "stack_modelable": true,
+      "unavailable_reason": null,
+      "source": "HBM3_HBM3E_HBM4_HBM4E_规格对比.md#3",
+      "provenance": {
+        "memory_type": "SECONDARY_SOURCE",
+        "stacks": "ASSUMED_SIMULATOR_VALUE",
+        "stack_capacity": "SECONDARY_SOURCE",
+        "physical_capacity": "DERIVED",
+        "usable_capacity": "ASSUMED_SIMULATOR_VALUE",
+        "gpu_bandwidth": "DERIVED",
+        "stack_bandwidth": "ESTIMATED"
+      }
+    },
+    "hbm4e_12hi": {
+      "display_name": "HBM4E 12-Hi representative (48 GB/stack, 16 Gbps sample)",
+      "memory_type": "HBM4E",
+      "stacks_per_gpu": 6,
+      "stack_capacity_gb": 48,
+      "physical_capacity_gb": 288,
+      "usable_capacity_gb": 288,
+      "gpu_bandwidth_gbps": 24576,
+      "stack_bandwidth_gbps": 4096,
+      "stack_modelable": true,
+      "unavailable_reason": null,
+      "source": "HBM3_HBM3E_HBM4_HBM4E_规格对比.md#3",
+      "provenance": {
+        "memory_type": "SECONDARY_SOURCE",
+        "stacks": "ASSUMED_SIMULATOR_VALUE",
+        "stack_capacity": "SECONDARY_SOURCE",
+        "physical_capacity": "DERIVED",
+        "usable_capacity": "ASSUMED_SIMULATOR_VALUE",
+        "gpu_bandwidth": "DERIVED",
+        "stack_bandwidth": "SECONDARY_SOURCE"
+      }
+    }
+  }
+}

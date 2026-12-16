@@ -1,0 +1,43 @@
+# Build artifacts
+astra-sim-alibabacloud/build/simai_analytical/build/
+astra-sim-alibabacloud/build/astra_ns3/build/
+astra-sim-alibabacloud/build/simai_phy/build/
+astra-sim-alibabacloud/extern/
+build-optimized/
+bin/
+
+# SimCCL standalone build artifacts
+SimCCL/standalone/build/
+SimCCL/standalone/build_*/
+SimCCL/tools/pat_simulator
+
+# C++ Python extensions built locally
+scripts/hbf/**/_dataflow_replay_cpp*.so
+scripts/hbf/**/_hbf_dynamic_bridge*.so
+
+# Simulation outputs and runtime logs
+results/
+test/log/
+*.log
+*.bak
+ncclFlowModel_*.csv
+send.txt
+
+# Generated topology files
+astra-sim-alibabacloud/inputs/topo/Rail_Opti_SingleToR_*
+/Rail_Opti_SingleToR_*
+
+# Python caches & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.venv/
+
+# Editor & OS files
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*.swo
+*~

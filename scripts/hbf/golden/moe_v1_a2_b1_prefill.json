@@ -1,0 +1,11 @@
+{
+ "detailed_flow_plan": 7520,
+ "ep_tree_sha256": "a97106bd919dab57de3cf0a554b63b609c204830c9986fa140d6d87876003a65",
+ "fct_rows": 7520,
+ "fct_sha256": "0d078c708290c4030a230e3caafabb576f632a573b5484f6672553364e883ffb",
+ "flows_completed": 7520,
+ "flows_created": 7520,
+ "phase_ms": 400.999866,
+ "status": "OK",
+ "workload_sha256": "d2ae8495f1fd41fe3dcfb0f073bcc093785c2eb7a3dfb625da63cfa5a74c2c8a"
+}
