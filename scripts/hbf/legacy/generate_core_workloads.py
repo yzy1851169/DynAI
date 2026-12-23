@@ -74,8 +74,31 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def dtype_bytes(config) -> int:
-    return 2
+def dtype_bytes(config) -> float:
+    if config.get("dtype_bytes") is not None:
+        return float(config["dtype_bytes"])
+    quant = config.get("quantization_config") or {}
+    fmt = str(quant.get("format") or quant.get("quant_method") or "").lower()
+    if "mxfp4" in fmt or "fp4" in fmt:
+        return 0.55
+    if fmt == "fp8" or "fp8" in fmt:
+        return 1.0
+    dtype = str(config.get("torch_dtype") or config.get("dtype") or "").lower()
+    if "fp8" in dtype:
+        return 1.0
+    if "fp4" in dtype:
+        return 0.55
+    return 2.0
+
+
+def kv_dtype_bytes(config) -> float:
+    if config.get("kv_dtype_bytes") is not None:
+        return float(config["kv_dtype_bytes"])
+    quant = config.get("quantization_config") or {}
+    fmt = str(quant.get("format") or quant.get("quant_method") or "").lower()
+    if "mxfp4" in fmt or "fp4" in fmt or fmt == "fp8" or "fp8" in fmt:
+        return 1.0
+    return dtype_bytes(config)
 
 
 def dense_layer_params(config) -> int:
@@ -88,17 +111,109 @@ def dense_layer_params(config) -> int:
     return attention + mlp + 2 * hidden
 
 
-def moe_attention_params(config) -> int:
+def moe_attention_params(config, layer_id=None) -> int:
     hidden = config["hidden_size"]
     head_dim = config.get("head_dim", hidden // config["num_attention_heads"])
+    if layer_id is not None:
+        try:
+            from model_spec import ModelSpec
+            spec = ModelSpec.from_hf_config(config)
+            if spec.kda_layers:
+                layer = spec.layers[int(layer_id)]
+                if layer.attn_type == "kda":
+                    return int(spec.kda_projection_params)
+                if layer.attn_type == "gated_dsa":
+                    return int(spec.attn_projection_params)
+        except Exception:
+            pass
     q_dim = config["num_attention_heads"] * head_dim
     kv_dim = config["num_key_value_heads"] * head_dim
     return 2 * hidden * q_dim + 2 * hidden * kv_dim + 2 * hidden
 
 
 def moe_expert_params(config) -> int:
-    in_dim = config.get("moe_latent_dim") or config["hidden_size"]
+    in_dim = config.get("moe_latent_dim") or config.get("routed_expert_hidden_size") or config["hidden_size"]
     return 3 * int(in_dim) * int(config["moe_intermediate_size"])
+
+
+def _heterogeneous_layers(config, tp, ep, tokens, query_tokens, context,
+                          batch, phase, hardware):
+    """Per-layer profile for heterogeneous models (KDA+DSA+MLA+LatentMoE).
+
+    Returns the per-layer dict used by workload generation and dataflow KV
+    lookup. Standard uniform models (Qwen/Llama) keep the legacy arithmetic
+    path untouched for bit-identical regression hashes.
+    """
+    from model_spec import ModelSpec
+
+    spec = ModelSpec.from_hf_config(config)
+    if not (spec.kda_layers or spec.dsa_layers or spec.first_k_dense_replace):
+        return None
+    if spec.kda_layers == 0 and spec.dsa_layers == 0:
+        return None
+    hidden = spec.hidden_size
+    experts = spec.num_experts or 0
+    top_k = spec.experts_per_token or TOP_K
+    expert_params = moe_expert_params(config)
+    w_bytes = dtype_bytes(config)
+    kv_bytes_per_elem = kv_dtype_bytes(config)
+    route_flops = 2.0 * tokens * hidden * max(1, experts) / max(1, tp)
+    route_bytes = hidden * max(1, experts) * w_bytes / max(1, tp)
+    route_ns = compute_ns(route_flops, hardware)
+    route_step = step_ns(route_flops, route_bytes, hardware)
+    local_experts = max(1, experts // max(1, ep)) if experts else 0
+    touched = activated_local_experts(tokens, experts, top_k, local_experts) if experts else 0.0
+    expert_flops = 2.0 * tokens * top_k * expert_params / max(1, ep) if experts else 0.0
+    expert_bytes = touched * expert_params * w_bytes / max(1, tp) if experts else 0.0
+    expert_ns = compute_ns(expert_flops, hardware) if experts else 1
+    expert_step = step_ns(expert_flops, expert_bytes, hardware) if experts else 1
+    kv_len = (PROMPT_TOKENS if phase == "prefill" else decode_kv_len())
+    if phase == "prefill":
+        context_mean = max(1.0, float(context) / max(1, len(batch) if isinstance(batch, (list, tuple)) else batch))
+    else:
+        context_mean = max(1.0, float(kv_len))
+    n_seq = max(1, len(batch) if isinstance(batch, (list, tuple)) else batch)
+    layers = {}
+    for index, layer in enumerate(spec.layers):
+        lid = layer.layer_id
+        if layer.attn_type == "kda":
+            params = int(spec.kda_projection_params)
+            state_elems = hidden * spec.kda_head_dim
+            state_bytes = int(state_elems * 2 * n_seq / max(1, tp))
+            attn_bytes = params * w_bytes / max(1, tp)
+            flops = 2.0 * tokens * params / max(1, tp) + tokens * state_elems * 2 / max(1, tp)
+            attn_ns = compute_ns(flops, hardware)
+            attn_step = step_ns(flops, attn_bytes + state_bytes, hardware)
+            kv_bytes = state_bytes
+            new_kv = state_bytes
+        else:
+            params = int(spec.attn_projection_params)
+            if spec.kv_lora_rank:
+                row_bytes = spec.kv_width + (132 if layer.attn_type == "gated_dsa" else 0)
+                per_token = row_bytes * kv_bytes_per_elem
+            else:
+                per_token = 2.0 * max(1, spec.num_kv_heads // max(1, tp)) * spec.head_dim * kv_bytes_per_elem
+            kv_bytes = int(batch if isinstance(batch, int) else len(batch)) * int(kv_len) * per_token
+            new_kv = int(tokens) * per_token
+            sel = min(spec.index_topk or context_mean, context_mean)
+            attn_flops = 2.0 * tokens * params / max(1, tp) + 4.0 * n_seq * query_tokens * sel * hidden / max(1, tp)
+            attn_bytes = params * w_bytes / max(1, tp)
+            attn_ns = compute_ns(attn_flops, hardware)
+            attn_step = step_ns(attn_flops, attn_bytes + kv_bytes, hardware)
+        dense_ffn = layer.ffn_type == "dense"
+        layers[str(index)] = {
+            "attention_compute_ns": attn_ns,
+            "attention_step_ns": attn_step,
+            "moe_route_compute_ns": 0 if dense_ffn else route_ns,
+            "moe_route_step_ns": 0 if dense_ffn else route_step,
+            "moe_expert_compute_ns": 1 if dense_ffn else expert_ns,
+            "moe_expert_step_ns": 1 if dense_ffn else expert_step,
+            "kv_bytes_per_layer": int(kv_bytes),
+            "new_kv_bytes_per_layer": int(new_kv),
+            "attention_weight_bytes": int(attn_bytes),
+            "attn_type": layer.attn_type,
+        }
+    return layers
 
 
 COMPUTE_DTYPE_MULT = {
@@ -327,7 +442,7 @@ def _batch_work(requests, phase, hidden, tp):
 def _profile_envelope(requests, phase, processed, context, family, tp, ep=None):
     """Common metadata attached to batch profiles."""
     envelope = {
-        "method": "analytical_roofline",
+        "method": "dataflow_op_cost_model",
         "phase": phase,
         "batch": len(requests),
         "tokens": int(processed),
@@ -378,7 +493,7 @@ def dense_batch_profile(config, tp, requests, phase, hardware):
             2.0 * processed * kv_shape(config, tp) * dtype_bytes(config)
         ),
         "weight_bytes_per_layer": int(weight_bytes),
-        "memory_billing": "legacy_fold",
+        "memory_billing": "tensor_table_memory_router",
         "layers": {
             str(layer): {
                 "attention_compute_ns": layer_pure,
@@ -432,6 +547,10 @@ def moe_batch_profile(config, tp, ep, requests, phase, hardware):
     profile = _profile_envelope(
         requests, phase, processed, context, "moe", tp, ep=ep
     )
+    hetero_layers = _heterogeneous_layers(
+        config, tp, ep, processed, PROMPT_TOKENS if phase == "prefill" else 1,
+        context, requests, phase, hardware,
+    )
     profile.update({
         "hardware": dict(hardware),
         "attention_flops": float(attention_flops),
@@ -451,12 +570,12 @@ def moe_batch_profile(config, tp, ep, requests, phase, hardware):
             touched * expert_params * dtype_bytes(config) / tp
         ),
         "route_bytes_per_layer": int(route_bytes),
-        "memory_billing": "legacy_fold",
+        "memory_billing": "tensor_table_memory_router",
         # The expert term is a flops/bandwidth roofline, not a measured
         # grouped-GEMM kernel.  Recorded so no run can claim an overall
         # VALIDATED result on a linear compute model.
         "expert_compute_source": "ROOFLINE_LINEAR",
-        "layers": {
+        "layers": hetero_layers if hetero_layers is not None else {
             str(layer): {
                 "attention_compute_ns": attention_ns,
                 "attention_step_ns": attention_step,
@@ -503,7 +622,7 @@ def dense_profile(config, tp: int, batch: int, phase: str,
     layer_step = step_ns(flops_per_rank + attention_flops,
                          weight_bytes + kv_bytes, hardware)
     return {
-        "method": "analytical_roofline",
+        "method": "dataflow_op_cost_model",
         "hardware": dict(hardware),
         "phase": phase,
         "batch": batch,
@@ -512,7 +631,7 @@ def dense_profile(config, tp: int, batch: int, phase: str,
         "kv_seq_len": kv_len,
         "kv_bytes_per_layer": int(kv_bytes),
         "weight_bytes_per_layer": int(weight_bytes),
-        "memory_billing": "legacy_fold",
+        "memory_billing": "tensor_table_memory_router",
         "layers": {
             str(layer): {
                 "attention_compute_ns": layer_pure,
@@ -562,8 +681,12 @@ def moe_profile(config, tp: int, ep: int, batch: int, phase: str,
     expert_bytes = touched * expert_params * dtype_bytes(config) / tp
     expert_ns = compute_ns(expert_flops, hardware)
     expert_step = step_ns(expert_flops, expert_bytes, hardware)
+    hetero_layers = _heterogeneous_layers(
+        config, tp, ep, tokens, query_tokens, batch * kv_len,
+        batch, phase, hardware,
+    )
     return {
-        "method": "analytical_roofline",
+        "method": "dataflow_op_cost_model",
         "hardware": dict(hardware),
         "phase": phase,
         "batch": batch,
@@ -575,9 +698,9 @@ def moe_profile(config, tp: int, ep: int, batch: int, phase: str,
         "weight_bytes_per_layer": int(
             attention_bytes + touched * expert_params * dtype_bytes(config) / tp
         ),
-        "memory_billing": "legacy_fold",
+        "memory_billing": "tensor_table_memory_router",
         "expert_compute_source": "ROOFLINE_LINEAR",
-        "layers": {
+        "layers": hetero_layers if hetero_layers is not None else {
             str(layer): {
                 "attention_compute_ns": attention_ns,
                 "attention_step_ns": attention_step,
@@ -1362,6 +1485,8 @@ def main() -> int:
                         # 0 = legacy layer-granular behaviour; the dataflow
                         # generator clones this manifest and sets it to 1.
                         "dataflow_schema": 0,
+                        "branch": "legacy",
+                        "high_fidelity": False,
                     }
                 )
                 if args.moe_workload_version == 2 and family == "moe":

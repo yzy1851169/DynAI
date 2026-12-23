@@ -158,7 +158,7 @@ def prepare_cell(dse, cell, entry, world, *, placement=None):
     dram = host["cpu_tier_read_bandwidth_Bps"]
     link = host["cpu_link_read_bandwidth_Bps"]
     host_capacity = host["host_dram_capacity_bytes_per_node"]
-    rank_tables, rank_manifests, ranks = [], [], []
+    rank_tables, rank_manifests, rank_name_maps, ranks = [], [], [], []
     passes = 1 if cell["phase"] == "prefill" else cell["decode_steps"]
     for rank in range(world):
         home = source / f"rank_{rank}"
@@ -171,15 +171,29 @@ def prepare_cell(dse, cell, entry, world, *, placement=None):
 
         layout = {}
         first = {}
+        generic_blocks = {}
+        legacy_named = True
         for line in tensors:
             if not line.startswith("tensor "):
                 continue
             _, name, *fields = line.split()
             fields = dict(zip(fields[::2], fields[1::2]))
-            match = re.fullmatch(r"w\.l\d+\.b(\d+)(?:\..*)?", name)
-            if match:
-                block = int(match[1])
-                first[block] = min(first.get(block, len(order)), order.get(name, len(order)))
+            if name.startswith("w.") and fields.get("lifetime") == "persistent":
+                match = re.fullmatch(r"w\.l(\d+)\.b(\d+)(?:\..*)?", name)
+                base = re.sub(r"\.c\d+$", "", name)
+                if match:
+                    block = int(match[2])
+                    first[block] = min(first.get(block, len(order)), order.get(name, len(order)))
+                    continue
+                legacy_named = False
+                lm = re.match(r"w\.l(\d+)", name)
+                rec = generic_blocks.setdefault(base, {
+                    "layer": int(lm.group(1)) if lm else 0,
+                    "bytes": 0,
+                    "first": order.get(name, len(order)),
+                })
+                rec["bytes"] += int(fields["bytes"])
+                rec["first"] = min(rec["first"], order.get(name, len(order)))
                 continue
             key = name
             step = int(fields.get("bytes_per_pass", 0))
@@ -190,16 +204,33 @@ def prepare_cell(dse, cell, entry, world, *, placement=None):
                     size += step
             layout[key] = max(layout.get(key, 0), size)
 
+        next_block = max(first) + 1 if first else 0
+        name_map = {}
+        for base, rec in generic_blocks.items():
+            rec["block"] = next_block
+            first[next_block] = rec["first"]
+            name_map[base] = next_block
+            next_block += 1
+
         weights, lines = [], {}
-        for line in (weight_source / f"rank_{rank}.txt").read_text().splitlines():
-            if not line.startswith("layer "):
-                continue
-            fields = dict(zip(line.split()[::2], line.split()[1::2]))
-            block = int(fields["block"])
-            weights.append(WeightBlock(block, int(fields["bytes"]), first.get(block, len(order))))
-            lines[block] = re.sub(r"\s+tier\s+\w+", "", line)
+        manifest_path = weight_source / f"rank_{rank}.txt"
+        if legacy_named and manifest_path.is_file():
+            for line in manifest_path.read_text().splitlines():
+                if not line.startswith("layer "):
+                    continue
+                fields = dict(zip(line.split()[::2], line.split()[1::2]))
+                block = int(fields["block"])
+                weights.append(WeightBlock(block, int(fields["bytes"]), first.get(block, len(order))))
+                lines[block] = re.sub(r"\s+tier\s+\w+", "", line)
         if not set(first) <= lines.keys():
-            raise ValueError(f"rank {rank}: tensor IDs do not match the weight manifest")
+            if legacy_named and not generic_blocks:
+                raise ValueError(f"rank {rank}: tensor IDs do not match the weight manifest")
+            weights, lines = [], {}
+            for base, rec in generic_blocks.items():
+                block = rec["block"]
+                weights.append(WeightBlock(block, int(rec["bytes"]), first.get(block, len(order))))
+                lines[block] = (f"layer {int(rec['layer'])} block {block} "
+                                f"bytes {int(rec['bytes'])} page_begin 0")
         actual_non_weight = sum(dse.align(x) for x in layout.values())
         reserved_kv = int(cell.get("kv_reservation_by_rank", {}).get(str(rank), 0))
         actual_kv = sum(dse.align(size) for name, size in layout.items()
@@ -216,6 +247,7 @@ def prepare_cell(dse, cell, entry, world, *, placement=None):
                                 weight_cap_bytes=weight_cap))
         rank_tables.append(tensors)
         rank_manifests.append(lines)
+        rank_name_maps.append(name_map)
 
     nodes = range((world + cards - 1) // cards)
     if placement is None:
@@ -238,15 +270,54 @@ def prepare_cell(dse, cell, entry, world, *, placement=None):
         rid = rank.rank
         destination = dataflow / f"rank_{rid}"
         destination.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source / f"rank_{rid}/op_table.txt", destination / "op_table.txt")
+        rename: dict = {}
         tensor_lines = []
         for line in rank_tables[rid]:
             match = re.match(r"tensor w\.l\d+\.b(\d+)(?:\.|\s)", line)
-            if match:
-                tier = homes[rid, int(match[1])]
+            block = int(match[1]) if match else None
+            name = line.split()[1] if line.startswith("tensor ") else ""
+            if block is None and line.startswith("tensor w."):
+                base = re.sub(r"\.c\d+$", "", name)
+                block = rank_name_maps[rid].get(base)
+            if block is not None:
+                # Schema-v1 detailed weight routing requires IDs of the form
+                # w.l<layer>.b<block_id>[.<dynamic-suffix>] matching the weight
+                # manifest.  Preserve the 4-D dynamic suffix (exp_*, etc.) while
+                # inserting the block id so HBF/CPU placement can resolve it.
+                if name.startswith("w.") and not re.match(r"w\.l\d+\.b\d+(?:\.|$)", name):
+                    layer_m = re.match(r"w\.l(\d+)\.(.*)$", name)
+                    if layer_m:
+                        canon = f"w.l{int(layer_m.group(1))}.b{block}.{layer_m.group(2)}"
+                    else:
+                        rec_layer = 0
+                        for base_name, mapped_block in rank_name_maps[rid].items():
+                            if mapped_block == block:
+                                rec_layer = int(re.match(r"w\.l(\d+)", base_name).group(1)) if re.match(r"w\.l(\d+)", base_name) else 0
+                                break
+                        canon = f"w.l{rec_layer}.b{block}.{name.replace('.', '_')}"
+                    if canon != name:
+                        rename[name] = canon
+                        line = line.replace(f"tensor {name} ", f"tensor {canon} ", 1)
+                tier = homes[rid, block]
                 line = re.sub(r"\bhome \w+ cacheable [01]", f"home {tier} cacheable {int(tier != 'hbm')}", line)
             tensor_lines.append(line)
         (destination / "tensor_table.txt").write_text("\n".join(tensor_lines) + "\n")
+        op_text = (source / f"rank_{rid}/op_table.txt").read_text()
+        if rename:
+            rewritten = []
+            for line in op_text.splitlines():
+                if line.startswith("op "):
+                    tokens = line.split()
+                    for idx, tok in enumerate(tokens):
+                        if tok in ("inputs", "outputs") and idx + 1 < len(tokens):
+                            value = tokens[idx + 1]
+                            if value != "-":
+                                tokens[idx + 1] = ",".join(
+                                    rename.get(item, item) for item in value.split(","))
+                    line = " ".join(tokens)
+                rewritten.append(line)
+            op_text = "\n".join(rewritten) + ("\n" if op_text.endswith("\n") else "")
+        (destination / "op_table.txt").write_text(op_text)
         (manifest / f"rank_{rid}.txt").write_text("".join(
             f"{line} tier {homes[rid, block]}\n"
             for block, line in rank_manifests[rid].items() if homes[rid, block] != "hbm"))
@@ -257,9 +328,22 @@ def prepare_cell(dse, cell, entry, world, *, placement=None):
                                 staging_bytes=staging[rid], resident_bytes=totals,
                                 blocks={b.block_id: homes[rid, b.block_id] for b in rank.weights}))
     (path / "placement.json").write_text(json.dumps(allocations, indent=2) + "\n")
-    (dataflow / "memory_topology.txt").write_text(
-        f"schema_version 1\ntier hbm kind hbm scope per_gpu domain 0 capacity_bytes {budget} "
-        f"bandwidth_Bps {int(split.hbm_bandwidth_Bps)} latency_ns 0 cache 1\n")
+    topo_lines = [
+        "schema_version 1",
+        f"tier hbm kind hbm scope per_gpu domain 0 capacity_bytes {budget} "
+        f"bandwidth_Bps {int(split.hbm_bandwidth_Bps)} latency_ns 0 cache 1",
+    ]
+    if int(split.hbf_capacity_bytes_per_node) > 0:
+        hbf_bw = int(split.hbf_host_interface_read_bandwidth_Bps_per_node)
+        topo_lines.append(
+            f"tier hbf kind hbf scope shared domain 0 "
+            f"capacity_bytes {int(split.hbf_capacity_bytes_per_node)} "
+            f"bandwidth_Bps {hbf_bw} latency_ns 0 cache 0"
+        )
+        topo_lines.append(
+            f"link hbf_to_hbm src hbf dst hbm bandwidth_Bps {hbf_bw} latency_ns 0"
+        )
+    (dataflow / "memory_topology.txt").write_text("\n".join(topo_lines) + "\n")
     out = path / "resolved.conf"
     stats = dse.RUNS_DIR / dse.split_key(split) / cell["cell_id"]
     worst = max(allocations, key=lambda r: r["non_weight_bytes"] + r["resident_bytes"]["hbm"])

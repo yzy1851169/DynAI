@@ -31,7 +31,7 @@ def _sha256(path: Path) -> str:
 
 
 def load_profile(path: Optional[Path], *, required: bool = False,
-                 ep: int = 1) -> Dict:
+                 ep: int = 1, require_measured: bool = False) -> Dict:
     """Return metadata timings plus provenance and validation status."""
 
     if path is None:
@@ -53,7 +53,7 @@ def load_profile(path: Optional[Path], *, required: bool = False,
                 "route_ns": 0,
             },
             "transport": {
-                "mode": "legacy",
+                "mode": "unmeasured",
                 "per_flow_override": False,
                 "channel_mapping": "UNKNOWN",
             },
@@ -123,8 +123,13 @@ def load_profile(path: Optional[Path], *, required: bool = False,
     if not isinstance(transport, dict):
         raise ProfileError("profile.transport must be a mapping")
     mode = str(transport.get("mode", "legacy"))
-    if mode not in {"legacy", "measured"}:
+    if mode not in {"legacy", "measured", "unmeasured"}:
         raise ProfileError(f"unsupported transport mode: {mode}")
+    if require_measured and mode != "measured":
+        raise ProfileError(
+            f"profile {path} uses transport.mode={mode}; the DataFlow path requires "
+            "a measured (CALIBRATED/VALIDATED) communication profile"
+        )
     if mode == "measured" and status not in {"CALIBRATED", "VALIDATED"}:
         raise ProfileError(
             "measured transport requires CALIBRATED or VALIDATED status"

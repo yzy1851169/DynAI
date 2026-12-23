@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use DynAI in your research, please cite it using the metadata below."
+type: software
+title: "DynAI: Full-Stack Simulation for Dynamic LLM Training and Serving on Multi-Tier Memory Clusters"
+version: "0.2.0"
+date-released: "2026-12-23"
+license: MIT
+repository-code: "https://github.com/yzy1851169/DynAI"
+url: "https://github.com/yzy1851169/DynAI"
+authors:
+  - name: "DynAI Maintainers"
+abstract: >-
+  DynAI is a full-stack simulator for dynamic LLM training and serving across
+  multi-tier memory hierarchies (HBM, HBF, Host DRAM), operator-level 4-D
+  DataFlow execution, MoE communication graphs, and packet-level cluster fabrics.
+keywords:
+  - llm-simulation
+  - high-bandwidth-flash
+  - dataflow
+  - moe
+  - network-simulation
+  - distributed-systems

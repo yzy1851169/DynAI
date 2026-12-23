@@ -14,6 +14,7 @@ ACTIVE_SUBDIRS = (
     "dse",
     "probes",
     "reporting",
+    "legacy",
 )
 
 

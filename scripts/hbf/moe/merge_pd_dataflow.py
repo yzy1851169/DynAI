@@ -5,7 +5,7 @@ import math
 import shutil
 from pathlib import Path
 
-import generate_core_workloads as core
+from legacy import generate_core_workloads as core
 from generate_pd_dataflow import MODELED_TIMING
 
 

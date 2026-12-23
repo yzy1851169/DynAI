@@ -1,4 +1,4 @@
-# SimAI Installation Guide
+# DynAI Installation Guide
 
 > [中文版](../CN/getting_started/installation.md)
 
@@ -8,7 +8,7 @@
 |---|---|---|
 | OS | Linux (Ubuntu 20.04+) | Tested on Ubuntu 20.04/22.04 |
 | GCC/G++ | 9.4.0+ | C++17 support required |
-| Python3 | 3.8+ | For topology generation scripts |
+| Python3 | 3.10+ | For topology generation and HBF/DataFlow tooling |
 | CMake | 3.14+ | Used by ns3 build |
 | GPU/CUDA | **Not required** | Simulation is CPU-only |
 | ninja | **Must NOT be installed** | ns3 build conflicts with ninja |
@@ -23,8 +23,8 @@
 ```bash
 # ns-3-alibabacloud, SimCCL, and aicb are vendored directly in this repository
 # (no `git submodule update` step is required).
-git clone <your-repo-url>
-cd SimAI-release/
+git clone https://github.com/yzy1851169/DynAI.git
+cd DynAI/
 ```
 
 ## Compile SimAI-Analytical
@@ -76,7 +76,7 @@ Output: `bin/SimAI_phynet`
 docker exec -it <container_name> bash
 
 # Inside container: compile ns3 mode
-cd /path/to/SimAI
+cd /path/to/DynAI
 ./scripts/build.sh -c ns3
 
 # Verify
@@ -110,6 +110,9 @@ python3 ./astra-sim-alibabacloud/inputs/topo/gen_Topo_Template.py \
 
 # Expected: simulation completes, generates ncclFlowModel_EndToEnd.csv
 ls ncclFlowModel_EndToEnd.csv
+
+# Run core Python unit tests
+pytest scripts/hbf/tests/ -q
 ```
 
 ---
@@ -127,4 +130,4 @@ Output: `build/simccl-standalone` (~300KB, no ns3 dependency, CPU-only)
 
 ---
 
-> Last edited: 2026-08-14
+> Last edited: 2026-12-23

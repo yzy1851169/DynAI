@@ -1,0 +1,6 @@
+# Mark large vendored upstream components so GitHub language stats and diffs
+# focus on DynAI first-party code.
+ns-3-alibabacloud/** linguist-vendored
+aicb/** linguist-vendored
+vidur-alibabacloud/** linguist-vendored
+SimCCL/** linguist-vendored

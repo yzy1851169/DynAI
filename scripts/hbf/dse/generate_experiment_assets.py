@@ -60,70 +60,63 @@ DECODE_TOKENS = 512
 BATCHES = [1, 16, 64]
 ROUTING = ["uniform", "zipf"]
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
+MODEL_CONFIG_PATHS = {
+    "llama3-70b": REPO_ROOT / "results/hbf/configs/model_configs/llama3-70b.json",
+    "qwen3-moe-235b-a22b": REPO_ROOT / "results/hbf/configs/model_configs/qwen3-moe-235b-a22b.json",
+    "deepseek-v3-671b": REPO_ROOT / "vidur-alibabacloud/data/hf_configs/deepseek_v3_config.json",
+    "kimi-k3.1-pro": REPO_ROOT / "results/hbf/configs/model_configs/kimi-k3.1-pro.json",
+}
+
+def _load_model(name: str, *, family: str, dtype_bytes: float = 2.0,
+                kv_dtype_bytes: float | None = None, tp: int = 2,
+                pp: int | None = 1) -> dict:
+    from model_spec import ModelSpec
+
+    path = MODEL_CONFIG_PATHS[name]
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    spec = ModelSpec.from_hf_config(raw, name=name)
+    cfg = raw.get("text_config", raw)
+    mla_layers = spec.num_layers - spec.kda_layers
+    model = {
+        "family": family,
+        "config_path": str(path),
+        "num_layers": spec.num_layers,
+        "hidden": spec.hidden_size,
+        "q_heads": spec.num_heads,
+        "kv_heads": spec.num_kv_heads,
+        "head_dim": spec.head_dim,
+        "intermediate": spec.intermediate_size,
+        "dtype_bytes": dtype_bytes,
+        "tp": tp,
+        "pp": pp,
+        "mla_layers": mla_layers if spec.kv_lora_rank else 0,
+        "linear_layers": spec.kda_layers,
+        "mla_latent_dim": (spec.kv_lora_rank + spec.qk_rope_head_dim) if spec.kv_lora_rank else 0,
+        "moe_latent_dim": (spec.routed_expert_hidden_size
+                            if spec.routed_expert_hidden_size != spec.hidden_size else 0),
+        "moe_intermediate": spec.moe_intermediate_size,
+        "experts": spec.num_experts,
+        "top_k": spec.experts_per_token,
+        "shared_experts": spec.shared_experts,
+        "kda_state_elems_per_layer": (spec.hidden_size * spec.kda_head_dim) if spec.kda_layers else 0,
+        "layer_attn_types": tuple(layer.attn_type for layer in spec.layers),
+        "layer_ffn_types": tuple(layer.ffn_type for layer in spec.layers),
+        "kda_projection_params": int(spec.kda_projection_params),
+        "attn_projection_params": int(spec.attn_projection_params),
+        "shared_expert_params": int(spec.shared_expert_params),
+    }
+    if kv_dtype_bytes is not None:
+        model["kv_dtype_bytes"] = kv_dtype_bytes
+    return model
+
+
 MODELS = {
-    "llama3-70b": {
-        "family": "dense",
-        "num_layers": 80,
-        "hidden": 8192,
-        "q_heads": 64,
-        "kv_heads": 8,
-        "head_dim": 128,
-        "intermediate": 28672,
-        "dtype_bytes": 2,
-        "tp": 2,
-        "pp": None,
-    },
-    "qwen3-moe-235b-a22b": {
-        "family": "moe",
-        "num_layers": 94,
-        "hidden": 4096,
-        "q_heads": 64,
-        "kv_heads": 4,
-        "head_dim": 128,
-        "moe_intermediate": 1536,
-        "experts": 128,
-        "top_k": 8,
-        "dtype_bytes": 2,
-        "tp": 2,
-        "pp": 1,
-    },
-    "deepseek-v3-671b": {
-        "family": "moe",
-        "num_layers": 61,
-        "hidden": 7168,
-        "q_heads": 128,
-        "kv_heads": 128,
-        "head_dim": 128,
-        "mla_latent_dim": 576,  # kv_lora_rank(512) + qk_rope_head_dim(64)
-        "moe_intermediate": 2048,
-        "experts": 256,
-        "top_k": 8,
-        "shared_experts": 1,
-        "dtype_bytes": 2,
-        "tp": 2,
-        "pp": 1,
-    },
-    "kimi-k3.1-2.8t-a104b": {
-        "family": "moe",
-        "num_layers": 93,
-        "mla_layers": 24,
-        "linear_layers": 69,
-        "kda_state_elems_per_layer": 7168 * 128,
-        "hidden": 7168,
-        "q_heads": 96,
-        "kv_heads": 96,
-        "head_dim": 128,
-        "mla_latent_dim": 576,   # kv_lora_rank(512) + qk_rope_head_dim(64)
-        "moe_latent_dim": 3584,  # Stable LatentMoE compressed dim
-        "moe_intermediate": 3072,
-        "experts": 896,
-        "top_k": 16,
-        "shared_experts": 2,
-        "dtype_bytes": 0.55,     # MXFP4 (4-bit weights + 8-bit group_size=32 scale)
-        "kv_dtype_bytes": 1,     # FP8 KV cache
-        "tp": 2,
-        "pp": 1,
-    },
+    "llama3-70b": _load_model("llama3-70b", family="dense", tp=2, pp=None),
+    "qwen3-moe-235b-a22b": _load_model("qwen3-moe-235b-a22b", family="moe", tp=2, pp=1),
+    "deepseek-v3-671b": _load_model("deepseek-v3-671b", family="moe", tp=2, pp=1),
+    "kimi-k3.1-pro": _load_model(
+        "kimi-k3.1-pro", family="moe", dtype_bytes=0.55, kv_dtype_bytes=1, tp=2, pp=1),
 }
 
 TOPOLOGIES = [
@@ -243,8 +236,15 @@ def dense_weight_bytes_per_gpu(model: Dict, local_layers: int) -> int:
     return local_layers * dense_layer_bytes(model) // model["tp"]
 
 
-def moe_attention_bytes(model: Dict) -> int:
+def moe_attention_bytes(model: Dict, layer_id: int | None = None) -> int:
     hidden = model["hidden"]
+    types = model.get("layer_attn_types") or ()
+    if layer_id is not None and types and int(layer_id) < len(types):
+        attn_type = types[int(layer_id)]
+        if attn_type == "kda" and model.get("kda_projection_params"):
+            return max(1, int(round(int(model["kda_projection_params"]) * float(model["dtype_bytes"]))))
+        if attn_type in ("gated_dsa", "mla") and model.get("attn_projection_params"):
+            return max(1, int(round(int(model["attn_projection_params"]) * float(model["dtype_bytes"]))))
     q_dim = model["q_heads"] * model["head_dim"]
     kv_dim = model["kv_heads"] * model["head_dim"]
     params = 2 * hidden * q_dim + 2 * hidden * kv_dim + 2 * hidden
@@ -292,7 +292,11 @@ def moe_kv_bytes_per_gpu(model: Dict, batch: int,
 
 def moe_weight_bytes_per_gpu(model: Dict, ep: int) -> int:
     local_experts = model["experts"] // ep
-    attention = model["num_layers"] * moe_attention_bytes(model) // model["tp"]
+    if model.get("layer_attn_types"):
+        attention = sum(moe_attention_bytes(model, layer)
+                        for layer in range(int(model["num_layers"]))) // model["tp"]
+    else:
+        attention = model["num_layers"] * moe_attention_bytes(model) // model["tp"]
     experts = model["num_layers"] * local_experts * moe_expert_bytes(model)
     return attention + experts
 
@@ -352,11 +356,13 @@ def hbf_budget(split) -> Dict:
 def rank_mapping(topology: Dict, family: str, model: Dict) -> List[Dict]:
     ranks = []
     tp = model["tp"]
-    pp = topology["dense_pp"] if family == "dense" else topology.get("moe_pp", 1)
+    pp = (topology.get("moe_pp") if family == "moe" else topology.get("dense_pp"))
+    if not pp:
+        pp = int(model.get("pp") or 1)
     ep = topology["moe_ep"] if family == "moe" else 1
     stage_map = stage_layers(model["num_layers"], pp)
     for rank in range(topology["world_size"]):
-        pp_stage = rank // (tp * ep)
+        pp_stage = (rank // (tp * ep)) % pp
         tp_rank = rank % tp
         ep_rank = rank // tp % ep
         node_id = rank // topology["gpus_per_node"]
@@ -396,7 +402,7 @@ def write_weight_manifest(path: Path, family: str, model: Dict, mapping: Dict,
             page_begin += pages
             total_bytes += layer_bytes
     else:
-        attention_bytes = moe_attention_bytes(model) // model["tp"]
+        default_attention_bytes = moe_attention_bytes(model) // model["tp"]
         expert_bytes = moe_expert_bytes(model)
         # A single EP group owns every expert on every rank; the modulo filter
         # below would otherwise select no expert at all for ep_rank >= 1.
@@ -405,6 +411,9 @@ def write_weight_manifest(path: Path, family: str, model: Dict, mapping: Dict,
             if ep == 1 or e % ep == mapping["ep_rank"]
         ]
         for layer_id in mapping["layer_ids"]:
+            attention_bytes = moe_attention_bytes(model, layer_id) // model["tp"]
+            if attention_bytes <= 0:
+                attention_bytes = default_attention_bytes
             pages = max(1, math.ceil(attention_bytes / PAGE_BYTES))
             lines.append(
                 f"layer {layer_id} block {block_id} bytes {attention_bytes} "

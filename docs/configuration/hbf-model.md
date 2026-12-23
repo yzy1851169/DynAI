@@ -255,6 +255,14 @@ the emitted CSV.
 
 ## 6. Relationship to operator-level dataflow
 
+The repository exposes exactly two branches: frozen `legacy` and active high-fidelity
+`dataflow`.  `dataflow` always requires schema-v1 `dataflow_dir` assets, SimAI/ns-3
+capture at `MTU=1024` (`SIMAI_DATAFLOW_HIGH_FIDELITY=1`) or offline `dataflow_replay`,
+and records `branch=dataflow` on manifests/trials.  Missing assets or legacy markers
+fail closed; there is no silent fallback.  Model-specific private HBF engines and
+published-alignment branches have been removed and archived under
+`scripts/hbf/archive/removed_branches/`.
+
 Under dataflow schema v1 HBF is just one tier with `kind=hbf`: weight tensors
 declare `home hbf, cacheable 1` and HBM acts as their cache through
 `GPUWeightCache`. The op-level manifests refine "when to read, how much, and

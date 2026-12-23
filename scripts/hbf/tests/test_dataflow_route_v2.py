@@ -9,7 +9,7 @@ HBF = ROOT / "scripts" / "hbf"
 if str(HBF) not in sys.path:
     sys.path.insert(0, str(HBF))
 
-import generate_dataflow as df
+from legacy import generate_dataflow as df
 
 
 def test_v2_route_inputs():

@@ -19,16 +19,23 @@ import _paths as _hbf_paths  # noqa: E402,F401
 from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field
+from heapq import heappop, heappush
 import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from vllm_cb_scheduler import (
+    _call_pass_duration,
     _interp_prefill_pass,
+    _parse_prefix_fields,
     blocks_for_tokens,
 )
+try:
+    from prefix_cache import PrefixKVCache, PrefixKeyChain
+except ImportError:  # pragma: no cover - package-style import
+    from .prefix_cache import PrefixKVCache, PrefixKeyChain
 
 
-# Link constants matching scripts/hbf/dse/capture_qwen_concurrency.py
+# Link constants matching scripts/hbf/dse/dataflow_capture.py
 NVLINK5_UNI_GB_S = 900.0        # 7200 Gbps unidirectional
 NVLINK5_E2E_LAT_NS = 500.0      # 0.25 us x 2 hops (GPU -> NVSwitch -> GPU)
 RDMA_INTER_RACK_LAT_NS = 3000.0 # 0.5 + 1.0 + 1.0 + 0.5 us (4-hop Leaf-Spine)
@@ -106,6 +113,16 @@ class _PDReq:
     tokens_ns: List[float] = field(default_factory=list)
     kv_transfer_bytes: int = 0
     aborted: bool = False
+    # Prefix identity / residency (trace-level, bounded block cache)
+    prefix_id: Optional[str] = None
+    prefix_keys: Any = None
+    prefix_source: str = "none"
+    prefix_provenance: str = ""
+    requested_cached_tokens: int = 0
+    requested_cached_blocks: int = 0
+    realized_prefix_tokens: int = 0
+    pinned_prefix_blocks: int = 0
+    prompt_blocks: int = 0
 
 
 @dataclass
@@ -115,6 +132,7 @@ class _PInstance:
     busy_ns: float = 0.0
     queue: List[_PDReq] = field(default_factory=list)
     completed_reqs: int = 0
+    prefix_cache: Any = None
 
 
 @dataclass
@@ -131,6 +149,7 @@ class _DInstance:
     blocked_admissions: Optional[Tuple[Tuple[int, int, int], int, int]] = None
     running: List[_PDReq] = field(default_factory=list)
     completed_reqs: int = 0
+    prefix_cache: Any = None
 
 
 def _percentile(vals: List[float], pct: float) -> float:
@@ -139,6 +158,18 @@ def _percentile(vals: List[float], pct: float) -> float:
     s = sorted(vals)
     idx = min(len(s) - 1, max(0, int(math.ceil(pct / 100.0 * len(s))) - 1))
     return float(s[idx])
+
+
+def _compute_instance_kv_blocks(lib: Any, block_size: int) -> int:
+    """Total blocks for a pool from its per-rank KV capacities (min over ranks)."""
+    kv_per_token = getattr(lib, "kv_per_token", {}) or {}
+    kv_capacity = getattr(lib, "kv_capacity", {}) or {}
+    blocks = []
+    for r, unit in kv_per_token.items():
+        per_block = block_size * int(unit)
+        if per_block > 0:
+            blocks.append(int(kv_capacity.get(r, 0)) // per_block)
+    return max(0, min(blocks)) if blocks else 0
 
 
 def _compute_d_kv_blocks(
@@ -182,6 +213,9 @@ def run_pd_disagg_pool(
     d_scheduler_config: Optional[Dict[str, Any]] = None,
     d_memory_config: Optional[Dict[str, Any]] = None,
     dispatch_policy: str = "least_loaded",
+    client_concurrency: int | None = None,
+    strict_prefix_identity: bool = True,
+    allow_derived_prefix: bool = False,
 ) -> Dict[str, Any]:
     """Simulate a heterogeneous disaggregated P-pool + KV-transfer + D-pool cluster."""
     n_p = max(1, int(n_p))
@@ -212,9 +246,15 @@ def run_pd_disagg_pool(
         linear_state_bytes_per_req=0,
         kv_bytes_per_token_total=None,
         infinite_bw=False,
+        reuse_decode_prefix=False,
+        handoff_on_prefill_completion=False,
     )
     if kv_transfer_config:
         kv_cfg.update(kv_transfer_config)
+    reuse_decode_prefix = kv_cfg["reuse_decode_prefix"]
+    if reuse_decode_prefix and not (hasattr(pass_cache_d, "resident_prefix_tokens")
+                                    and hasattr(pass_cache_d, "remember_prefix")):
+        raise ValueError("decode prefix reuse requires a decode residency ledger")
 
     d_scfg = dict(
         block_size=16,
@@ -253,6 +293,9 @@ def run_pd_disagg_pool(
     )
     if total_d_blocks <= 0:
         raise ValueError(f"D-pool {getattr(lib_d, 'variant', '')}: total_kv_blocks is 0")
+    p_cache_blocks = _compute_instance_kv_blocks(lib_p, block_size)
+    if p_cache_blocks <= 0:
+        p_cache_blocks = total_d_blocks
 
     adm_block_limit = max(1, int(math.floor(adm_wm * total_d_blocks)))
 
@@ -279,31 +322,56 @@ def run_pd_disagg_pool(
                 return a
         return decode_anchors[-1]
 
-    # Build request objects sorted by arrival time
+    # Build request objects sorted by arrival time.  Prefix hits are always
+    # realized against a bounded block cache; full prompt length is preserved.
     reqs: List[_PDReq] = []
     for i, item in enumerate(trace):
-        orig_p = max(1, int(item.get("orig_prompt_toks", item.get("prompt_toks", 1))))
-        eff_p = max(1, int(item.get("effective_prompt_toks", item.get("prompt_toks", orig_p))))
-        hit = max(0, int(item.get("prefix_hit_toks", max(0, orig_p - eff_p))))
+        orig_p = max(1, int(
+            item.get("orig_prompt_toks", item.get("prompt_toks", item.get("input_toks", 1)))))
         out_toks = max(1, int(item.get("output_toks", 1)))
+        pmeta = _parse_prefix_fields(
+            i, item, orig_p, block_size,
+            strict_prefix_identity=strict_prefix_identity,
+            allow_derived_prefix=allow_derived_prefix,
+        )
         reqs.append(
             _PDReq(
                 idx=i,
                 arrival_ns=float(arrivals_ns[i]),
                 prompt_tokens=orig_p,
-                effective_prompt_tokens=eff_p,
-                prefix_hit_tokens=hit,
+                effective_prompt_tokens=orig_p,
+                prefix_hit_tokens=0,
                 target_output_tokens=out_toks,
+                prefix_id=pmeta["prefix_id"],
+                prefix_keys=pmeta["prefix_keys"],
+                prefix_source=pmeta["prefix_source"],
+                prefix_provenance=pmeta["prefix_provenance"],
+                requested_cached_tokens=pmeta["cached_tokens"],
+                requested_cached_blocks=pmeta["requested_cached_blocks"],
+                prompt_blocks=blocks_for_tokens(orig_p, block_size),
             )
         )
 
-    p_instances = [_PInstance(inst_id=i) for i in range(n_p)]
-    d_instances = [_DInstance(inst_id=i, total_kv_blocks=total_d_blocks) for i in range(n_d)]
+    p_instances = [
+        _PInstance(inst_id=i, prefix_cache=PrefixKVCache(p_cache_blocks, "lru"))
+        for i in range(n_p)
+    ]
+    d_instances = [
+        _DInstance(
+            inst_id=i,
+            total_kv_blocks=total_d_blocks,
+            prefix_cache=PrefixKVCache(total_d_blocks, "lru"),
+        )
+        for i in range(n_d)
+    ]
 
     # Step 1: Dispatch arrivals to P instances (least_loaded / round_robin)
     # and run P-pool prefill passes to produce exact (p_done_ns, xfer_done_ns) per request.
     # For realistic P queueing, we process arrivals in chronological order.
     order = sorted(range(n), key=lambda k: (reqs[k].arrival_ns, k))
+    if client_concurrency is not None and client_concurrency <= 0:
+        raise ValueError("client_concurrency must be positive")
+    admitted_requests = min(n, client_concurrency) if client_concurrency is not None else n
     next_arrival_ptr = 0
     rr_p = 0
     rr_d = 0
@@ -349,12 +417,13 @@ def run_pd_disagg_pool(
             sum(r.prompt_tokens + r.decoded_tokens for r in d_inst.running) / len(d_inst.running)
         ))
         anc = match_decode_anchor(mean_ctx)
-        proj_ns, _, _ = pass_cache_d.pass_duration("decode", anc, proj_b)
+        proj_ns, _, _ = _call_pass_duration(pass_cache_d, "decode", anc, proj_b)
         return (proj_ns / 1e6) <= float(slo_guard_ms) * slo_margin
 
     # Event-driven coupled loop over P instances, KV transfer, and D instances
     results: List[Optional[Dict[str, Any]]] = [None] * n
     completed_count = 0
+    speculative_commit = getattr(pass_cache_d, "speculative_commit", None)
     oom_aborted = 0
     backpressure_events = 0
     kv_blocked_admissions = 0
@@ -364,15 +433,63 @@ def run_pd_disagg_pool(
     max_prefill_batch = 0
     max_prefill_tokens = 0
     max_decode_batch = 0
+    pending_transfers: list[tuple[float, int]] = []
 
     def enqueue_arrivals_up_to(t_ns: float) -> None:
         nonlocal next_arrival_ptr
-        while next_arrival_ptr < n and reqs[order[next_arrival_ptr]].arrival_ns <= t_ns:
+        while next_arrival_ptr < admitted_requests and reqs[order[next_arrival_ptr]].arrival_ns <= t_ns:
             r = reqs[order[next_arrival_ptr]]
             next_arrival_ptr += 1
             p_inst = pick_p_instance(r)
             r.p_inst = p_inst.inst_id
             p_inst.queue.append(r)
+
+    def release_client(now_ns: float) -> None:
+        nonlocal admitted_requests
+        if admitted_requests < n:
+            req = reqs[order[admitted_requests]]
+            req.arrival_ns = max(req.arrival_ns, now_ns)
+            admitted_requests += 1
+
+    def handoff_ready_prefill(r: _PDReq) -> None:
+        nonlocal total_kv_transfer_bytes
+        if hasattr(pass_cache_p, "remember_prefix"):
+            pass_cache_p.remember_prefix(r.idx, r.p_inst)
+        d_target = pick_d_instance(r, r.p_done_ns)
+        r.d_inst = d_target.inst_id
+        resident = (pass_cache_d.resident_prefix_tokens(r.idx, r.d_inst, r.p_done_ns)
+                    if reuse_decode_prefix else 0)
+        if d_target.prefix_cache is not None and r.prefix_keys is not None and r.requested_cached_blocks > 0:
+            limit = min(r.requested_cached_blocks, len(r.prefix_keys))
+            matched = d_target.prefix_cache.lookup(r.prefix_keys, limit=limit)
+            resident = max(resident, matched * block_size)
+        missing = r.prompt_tokens - min(r.prompt_tokens, max(0, resident))
+        kv_bytes = missing * kv_per_tok_total + linear_state_bytes
+        r.kv_transfer_bytes = kv_bytes
+        total_kv_transfer_bytes += kv_bytes
+
+        # Model transfer serialization on target D instance's inbound fabric
+        xfer_exposure = compute_kv_transfer_ns(
+            kv_bytes=float(kv_bytes),
+            prefill_dur_ns=r.p_done_ns - r.p_start_ns,
+            bw_bytes_per_ns=bw_b_per_ns,
+            base_lat_ns=base_lat_ns,
+            transfer_mode=transfer_mode,
+            num_layers=num_layers,
+        )
+        # Raw wire occupancy for inbound link serialization
+        raw_wire_ns = 0.0 if bw_b_per_ns >= 1e17 else (float(kv_bytes) / bw_b_per_ns)
+        needs_transfer = not kv_cfg["infinite_bw"] and (kv_bytes or not reuse_decode_prefix)
+        xfer_start = max(r.p_done_ns, d_target.rx_free_ns) if needs_transfer else r.p_done_ns
+        r.xfer_start_ns = xfer_start
+        r.xfer_done_ns = xfer_start + xfer_exposure if needs_transfer else r.p_done_ns
+        if needs_transfer:
+            d_target.rx_free_ns = xfer_start + (
+                raw_wire_ns if transfer_mode == "sync_after_prefill" else min(raw_wire_ns, xfer_exposure)
+            )
+        d_target.inbound_waiting.append(r)
+        d_target.inbound_unsorted = True
+        d_target.blocked_admissions = None
 
     # Seed initial arrivals at t_0
     if order:
@@ -405,16 +522,23 @@ def run_pd_disagg_pool(
                     best_d_t = t_ready
                     best_d = d
 
-        next_arr_t = reqs[order[next_arrival_ptr]].arrival_ns if next_arrival_ptr < n else float("inf")
-        min_ev_t = min(best_p_t, best_d_t)
+        next_arr_t = (reqs[order[next_arrival_ptr]].arrival_ns
+                      if next_arrival_ptr < admitted_requests else float("inf"))
+        next_transfer_t = pending_transfers[0][0] if pending_transfers else float("inf")
+        min_ev_t = min(best_p_t, best_d_t, next_transfer_t)
 
         # If next external arrival happens strictly before any P/D action, pull it in first
         if next_arr_t < min_ev_t:
             enqueue_arrivals_up_to(next_arr_t)
             continue
 
+        if pending_transfers and next_transfer_t == min_ev_t:
+            _, req_idx = heappop(pending_transfers)
+            handoff_ready_prefill(reqs[req_idx])
+            continue
+
         if best_p is None and best_d is None:
-            if next_arrival_ptr < n:
+            if next_arrival_ptr < admitted_requests:
                 enqueue_arrivals_up_to(next_arr_t)
                 continue
             break
@@ -425,24 +549,42 @@ def run_pd_disagg_pool(
             p.clock_ns = max(p.clock_ns, best_p_t)
             enqueue_arrivals_up_to(p.clock_ns)
 
-            # Form a prefill batch up to p_max_reqs and p_max_toks
+            # Form a prefill batch up to p_max_reqs and p_max_toks.  Prefix
+            # hits are realized against this P instance's bounded block cache.
             batch: List[_PDReq] = []
             toks = 0
             while p.queue and len(batch) < p_max_reqs:
                 cand = p.queue[0]
                 if cand.arrival_ns > p.clock_ns:
                     break
-                if batch and toks + cand.effective_prompt_tokens > p_max_toks:
+                matched = 0
+                if (p.prefix_cache is not None and cand.prefix_keys is not None
+                        and cand.requested_cached_blocks > 0):
+                    limit = min(cand.requested_cached_blocks, len(cand.prefix_keys))
+                    matched = p.prefix_cache.lookup(cand.prefix_keys, limit=limit)
+                realized_tokens = matched * block_size
+                effective_tokens = max(0, cand.prompt_tokens - realized_tokens)
+                if batch and toks + effective_tokens > p_max_toks:
                     break
-                batch.append(p.queue.pop(0))
-                toks += cand.effective_prompt_tokens
+                p.queue.pop(0)
+                if matched > 0:
+                    p.prefix_cache.pin(cand.prefix_keys, matched, prefix_id=cand.prefix_id)
+                cand.pinned_prefix_blocks = matched
+                cand.realized_prefix_tokens = realized_tokens
+                cand.prefix_hit_tokens = realized_tokens
+                cand.effective_prompt_tokens = effective_tokens
+                batch.append(cand)
+                toks += effective_tokens
 
             if not batch:
                 # Next queued request arrives in the future
                 p.clock_ns = p.queue[0].arrival_ns
                 continue
 
-            dur_ns, _, _ = _interp_prefill_pass(pass_cache_p, prefill_anchors, toks)
+            dur_ns, _, _ = _interp_prefill_pass(pass_cache_p, prefill_anchors, max(1, toks))
+            if hasattr(pass_cache_p, "prefix_duration"):
+                dur_ns += sum(pass_cache_p.prefix_duration(r.effective_prompt_tokens, 0, r.prefix_hit_tokens, r.idx)
+                              for r in batch)
             p_start = p.clock_ns
             p_end = p_start + dur_ns
             p.clock_ns = p_end
@@ -452,35 +594,32 @@ def run_pd_disagg_pool(
             max_prefill_tokens = max(max_prefill_tokens, toks)
             batch_sizes[f"prefill:{len(batch)}"] += 1
 
-            # Hand off completed prefill requests to P->D KV transfer & target D instance
+            # Completed prompt blocks become resident in the P prefix cache.
+            if p.prefix_cache is not None:
+                # Release this batch's pins first so LRU eviction can make room.
+                for r in batch:
+                    if r.pinned_prefix_blocks > 0:
+                        p.prefix_cache.unpin(r.prefix_keys, r.pinned_prefix_blocks)
+                        r.pinned_prefix_blocks = 0
+                for r in batch:
+                    if r.prefix_keys is not None and r.prompt_blocks > 0:
+                        allowed_sources = {"session_chain", "block_hash"}
+                        if allow_derived_prefix:
+                            allowed_sources.add("derived")
+                        if r.prefix_source in allowed_sources:
+                            commit_blocks = min(r.prompt_blocks, len(r.prefix_keys))
+                            p.prefix_cache.commit(
+                                r.prefix_keys, commit_blocks, prefix_id=r.prefix_id)
+
             for r in batch:
                 r.p_start_ns = p_start
                 r.p_done_ns = p_end
-                kv_bytes = r.prompt_tokens * kv_per_tok_total + linear_state_bytes
-                r.kv_transfer_bytes = kv_bytes
-                total_kv_transfer_bytes += kv_bytes
-
-                d_target = pick_d_instance(r, p_end)
-                r.d_inst = d_target.inst_id
-
-                # Model transfer serialization on target D instance's inbound fabric
-                xfer_exposure = compute_kv_transfer_ns(
-                    kv_bytes=float(kv_bytes),
-                    prefill_dur_ns=float(dur_ns),
-                    bw_bytes_per_ns=bw_b_per_ns,
-                    base_lat_ns=base_lat_ns,
-                    transfer_mode=transfer_mode,
-                    num_layers=num_layers,
-                )
-                # Raw wire occupancy for inbound link serialization
-                raw_wire_ns = 0.0 if bw_b_per_ns >= 1e17 else (float(kv_bytes) / bw_b_per_ns)
-                xfer_start = max(p_end, d_target.rx_free_ns)
-                r.xfer_start_ns = xfer_start
-                r.xfer_done_ns = xfer_start + xfer_exposure
-                d_target.rx_free_ns = xfer_start + (raw_wire_ns if transfer_mode == "sync_after_prefill" else min(raw_wire_ns, xfer_exposure))
-                d_target.inbound_waiting.append(r)
-                d_target.inbound_unsorted = True
-                d_target.blocked_admissions = None
+                if kv_cfg["handoff_on_prefill_completion"]:
+                    # Concurrent P workers can complete in a different order than
+                    # their launches. Queue the handoffs by their completion times.
+                    heappush(pending_transfers, (p_end, r.idx))
+                else:
+                    handoff_ready_prefill(r)
 
         else:
             assert best_d is not None
@@ -494,7 +633,8 @@ def run_pd_disagg_pool(
                     d.inbound_waiting.sort(key=lambda r: (r.xfer_done_ns, r.idx))
                     d.inbound_unsorted = False
                 ready_n = bisect_right(d.inbound_waiting, d.clock_ns, key=lambda r: r.xfer_done_ns)
-                state = (ready_n, len(d.running), d.used_blocks)
+                state = (ready_n, len(d.running),
+                         d.used_blocks + d.prefix_cache.occupancy_blocks)
                 cached = d.blocked_admissions
                 # An unchanged ready prefix and resource state repeat the same failed
                 # admissions. Recheck a dynamic SLO guard before reusing its blockers.
@@ -509,8 +649,19 @@ def run_pd_disagg_pool(
                     still_waiting: List[_PDReq] = []
                     blocked_here = False
                     for r in d.inbound_waiting[:ready_n]:
-                        need_blocks = blocks_for_tokens(r.prompt_tokens + 1, block_size)
+                        matched_blocks = 0
+                        if (d.prefix_cache is not None and r.prefix_keys is not None
+                                and r.requested_cached_blocks > 0):
+                            limit = min(r.requested_cached_blocks, len(r.prefix_keys))
+                            matched_blocks = d.prefix_cache.lookup(r.prefix_keys, limit=limit)
+                            if matched_blocks > 0:
+                                d.prefix_cache.pin(
+                                    r.prefix_keys, matched_blocks, prefix_id=r.prefix_id)
+                        need_blocks = max(
+                            0, blocks_for_tokens(r.prompt_tokens + 1, block_size) - matched_blocks)
                         if need_blocks > total_d_blocks:
+                            if matched_blocks > 0:
+                                d.prefix_cache.unpin(r.prefix_keys, matched_blocks)
                             # Single request exceeds entire D instance KV budget -> abort
                             r.aborted = True
                             r.finish_ns = d.clock_ns
@@ -529,12 +680,37 @@ def run_pd_disagg_pool(
                                 "prefill_ns": r.p_done_ns - r.p_start_ns,
                                 "kv_transfer_ns": r.xfer_done_ns - r.p_done_ns,
                                 "d_wait_ns": max(0.0, d.clock_ns - r.xfer_done_ns),
+                                "prefix_hit_tokens": r.realized_prefix_tokens,
+                                "prefix_hit_tokens_requested": r.requested_cached_tokens,
+                                "prefix_source": r.prefix_source,
                             }
                             oom_aborted += 1
                             completed_count += 1
+                            release_client(d.clock_ns)
                             continue
 
-                        if len(d.running) >= d_max_running or (d.used_blocks + need_blocks > adm_block_limit and d.running):
+                        total_now = d.used_blocks + d.prefix_cache.occupancy_blocks
+                        allowed_blocks = adm_block_limit if d.running else total_d_blocks
+                        required = total_now + need_blocks
+                        evicted_for_admission = 0
+                        if len(d.running) >= d_max_running:
+                            if matched_blocks > 0:
+                                d.prefix_cache.unpin(r.prefix_keys, matched_blocks)
+                            kv_blocked_admissions += 1
+                            blocked_here = True
+                            still_waiting.append(r)
+                            continue
+                        if required > allowed_blocks:
+                            excess = required - allowed_blocks
+                            evictable = d.prefix_cache.evictable_blocks
+                            if excess <= evictable:
+                                evicted_for_admission = d.prefix_cache.evict_to(
+                                    d.prefix_cache.occupancy_blocks - excess)
+                                total_now -= evicted_for_admission
+                                required -= evicted_for_admission
+                        if required > allowed_blocks:
+                            if matched_blocks > 0:
+                                d.prefix_cache.unpin(r.prefix_keys, matched_blocks)
                             kv_blocked_admissions += 1
                             blocked_here = True
                             still_waiting.append(r)
@@ -542,16 +718,24 @@ def run_pd_disagg_pool(
                         if guard_allows is None:
                             guard_allows = slo_allows_d_admission(d)
                         if not guard_allows:
+                            if matched_blocks > 0:
+                                d.prefix_cache.unpin(r.prefix_keys, matched_blocks)
                             slo_blocked_admissions += 1
                             blocked_here = True
                             still_waiting.append(r)
                             continue
 
+                        r.pinned_prefix_blocks = matched_blocks
+                        r.realized_prefix_tokens = matched_blocks * block_size
+                        r.prefix_hit_tokens = r.realized_prefix_tokens
                         r.allocated_blocks = need_blocks
                         r.d_admit_ns = d.clock_ns
                         d.used_blocks += need_blocks
                         d.running.append(r)
                         guard_allows = None
+                        occ = d.used_blocks + d.prefix_cache.occupancy_blocks
+                        if occ > d.peak_blocks:
+                            d.peak_blocks = occ
                     if blocked_here:
                         backpressure_events += 1
                     kv_blocked = kv_blocked_admissions - previous_kv
@@ -572,7 +756,7 @@ def run_pd_disagg_pool(
                 sum(r.prompt_tokens + r.decoded_tokens for r in d.running) / b_dec
             ))
             anc = match_decode_anchor(mean_ctx)
-            dur_ns, _, _ = pass_cache_d.pass_duration("decode", anc, b_dec)
+            dur_ns, _, _ = _call_pass_duration(pass_cache_d, "decode", anc, b_dec)
             d.clock_ns += dur_ns
             d.busy_ns += dur_ns
             batch_sizes[f"decode:{b_dec}"] += 1
@@ -581,20 +765,42 @@ def run_pd_disagg_pool(
             for r in d.running:
                 if r.first_token_ns is None:
                     r.first_token_ns = d.clock_ns
-                r.tokens_ns.append(d.clock_ns)
-                r.decoded_tokens += 1
-                need_b = blocks_for_tokens(r.prompt_tokens + r.decoded_tokens, block_size)
+                committed = (speculative_commit(r.idx, r.decoded_tokens, r.target_output_tokens)
+                             if speculative_commit else 1)
+                r.tokens_ns.extend([d.clock_ns] * committed)
+                r.decoded_tokens += committed
+                need_b = max(
+                    0, blocks_for_tokens(r.prompt_tokens + r.decoded_tokens, block_size)
+                    - r.pinned_prefix_blocks)
                 if need_b > r.allocated_blocks:
                     d.used_blocks += (need_b - r.allocated_blocks)
                     r.allocated_blocks = need_b
 
                 if r.decoded_tokens >= r.target_output_tokens:
                     r.finish_ns = d.clock_ns
-                    d.used_blocks -= r.allocated_blocks
-                    r.allocated_blocks = 0
+                    if reuse_decode_prefix:
+                        pass_cache_d.remember_prefix(r.idx, d.inst_id, ready_ns=d.clock_ns)
+                    if d.prefix_cache is not None:
+                        if r.pinned_prefix_blocks > 0:
+                            d.prefix_cache.unpin(r.prefix_keys, r.pinned_prefix_blocks)
+                            r.pinned_prefix_blocks = 0
+                        d.used_blocks -= r.allocated_blocks
+                        r.allocated_blocks = 0
+                        if r.prefix_keys is not None and r.prompt_blocks > 0:
+                            allowed_sources = {"session_chain", "block_hash"}
+                            if allow_derived_prefix:
+                                allowed_sources.add("derived")
+                            if r.prefix_source in allowed_sources:
+                                commit_blocks = min(r.prompt_blocks, len(r.prefix_keys))
+                                d.prefix_cache.commit(
+                                    r.prefix_keys, commit_blocks, prefix_id=r.prefix_id)
+                    else:
+                        d.used_blocks -= r.allocated_blocks
+                        r.allocated_blocks = 0
                     d.completed_reqs += 1
                     finished_ids.add(r.idx)
                     completed_count += 1
+                    release_client(d.clock_ns)
                     tpot = (
                         (r.finish_ns - r.first_token_ns) / float(max(1, r.decoded_tokens - 1))
                         if r.decoded_tokens > 1 and r.first_token_ns is not None
@@ -616,6 +822,9 @@ def run_pd_disagg_pool(
                         "kv_transfer_ns": max(0.0, r.xfer_done_ns - r.p_done_ns),
                         "d_wait_ns": max(0.0, r.d_admit_ns - r.xfer_done_ns),
                         "kv_transfer_bytes": r.kv_transfer_bytes,
+                        "prefix_hit_tokens": r.realized_prefix_tokens,
+                        "prefix_hit_tokens_requested": r.requested_cached_tokens,
+                        "prefix_source": r.prefix_source,
                     }
 
             if finished_ids:
@@ -624,12 +833,17 @@ def run_pd_disagg_pool(
             assert d.used_blocks == sum(r.allocated_blocks for r in d.running), (
                 f"D-inst {d.inst_id} block conservation violated: used={d.used_blocks}"
             )
-            if d.used_blocks > d.peak_blocks:
-                d.peak_blocks = d.used_blocks
+            occ = d.used_blocks + d.prefix_cache.occupancy_blocks
+            assert occ <= total_d_blocks, (
+                f"D-inst {d.inst_id} KV capacity violated: occ={occ} > {total_d_blocks}"
+            )
+            if occ > d.peak_blocks:
+                d.peak_blocks = occ
 
-    # End-of-simulation KV block conservation check
+    # End-of-simulation KV block conservation check (prefix cache blocks may persist)
     for d in d_instances:
         assert d.used_blocks == 0, f"D-inst {d.inst_id} KV block leak: used_blocks={d.used_blocks}"
+        assert d.used_blocks + d.prefix_cache.occupancy_blocks <= total_d_blocks
 
     valid_results = [r for r in results if r is not None]
     min_arr = min(r["arrival_ns"] for r in valid_results) if valid_results else 0.0
@@ -647,6 +861,28 @@ def run_pd_disagg_pool(
     xfer_ms = [r["kv_transfer_ns"] / 1e6 for r in valid_results]
     d_wait_ms = [r["d_wait_ns"] / 1e6 for r in valid_results]
     peak_d_blocks = max((d.peak_blocks for d in d_instances), default=0)
+    requested_prefix_total = sum(int(r.get("prefix_hit_tokens_requested", 0)) for r in valid_results)
+    realized_prefix_total = sum(int(r.get("prefix_hit_tokens", 0)) for r in valid_results)
+    prefix_recompute_total = max(0, requested_prefix_total - realized_prefix_total)
+    prefix_evictions = (
+        sum((p.prefix_cache.eviction_count if p.prefix_cache is not None else 0) for p in p_instances)
+        + sum((d.prefix_cache.eviction_count if d.prefix_cache is not None else 0) for d in d_instances)
+    )
+    prefix_resident_blocks = sum(
+        (d.prefix_cache.occupancy_blocks if d.prefix_cache is not None else 0) for d in d_instances)
+
+    four_d_d = (pass_cache_d.four_d_summary() if callable(getattr(pass_cache_d, "four_d_summary", None))
+                else {})
+    four_d_p = (pass_cache_p.four_d_summary() if callable(getattr(pass_cache_p, "four_d_summary", None))
+                else {})
+    four_d_row = next((row for row in trace if isinstance(row, dict)
+                       and (row.get("four_d_profile_sha256") or row.get("four_d_input_sha256"))), {})
+    four_d_profile = (four_d_d.get("four_d_profile_sha256")
+                      or four_d_p.get("four_d_profile_sha256")
+                      or four_d_row.get("four_d_profile_sha256"))
+    four_d_snapshot = (four_d_d.get("four_d_snapshot_sha256")
+                       or four_d_p.get("four_d_snapshot_sha256")
+                       or four_d_row.get("four_d_input_sha256"))
 
     return {
         "requests": results,
@@ -670,4 +906,27 @@ def run_pd_disagg_pool(
         "d_wait_p99_ms": round(_percentile(d_wait_ms, 99.0), 4),
         "backpressure_events": backpressure_events,
         "total_kv_transfer_gb": round(total_kv_transfer_bytes / 1e9, 4),
+        "prefix_hit_tokens_requested": requested_prefix_total,
+        "prefix_hit_tokens_realized": realized_prefix_total,
+        "prefix_hit_rate_realized": (
+            round(realized_prefix_total / float(requested_prefix_total), 4)
+            if requested_prefix_total > 0 else 0.0
+        ),
+        "prefix_recompute_tokens": prefix_recompute_total,
+        "prefix_cache_evictions": prefix_evictions,
+        "prefix_resident_blocks": prefix_resident_blocks,
+        "four_d_schema": 1,
+        "four_d_profile_sha256": four_d_profile,
+        "four_d_snapshot_sha256": four_d_snapshot,
+        "four_d_snapshot_count": int(four_d_d.get("four_d_snapshot_count", 0) or 0),
+        "four_d_missing_snapshots": int(four_d_d.get("four_d_missing_snapshots", 0) or 0),
+        "four_d_pass_failures": int(four_d_d.get("four_d_pass_failures", 0) or 0),
+        "four_d_c1_expert_layers": sum(int(row.get("four_d_c1_layers", 0) or 0)
+                                       for row in trace if isinstance(row, dict)),
+        "four_d_c2_prefix_pages": sum(int(row.get("four_d_c2_prefix_pages", row.get("lcp_hit_pages", 0)) or 0)
+                                      for row in trace if isinstance(row, dict)),
+        "four_d_c3_sparse_layers": sum(int(row.get("four_d_c3_sparse_layers", 0) or 0)
+                                       for row in trace if isinstance(row, dict)),
+        "four_d_c4_specdec_rounds": sum(int(row.get("four_d_c4_rounds", 0) or 0)
+                                        for row in trace if isinstance(row, dict)),
     }

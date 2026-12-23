@@ -47,7 +47,8 @@ DEFAULT_ROOT = REPO_ROOT / "results" / "hbf" / ".tmp" / "dataflow_compile_cache"
 
 _SOURCE_FILES = (
     "run_dataflow.py",
-    "run_qwen_concurrency.py",
+    "dataflow_capture_library.py",
+    "dataflow_pass_cache.py",
     "dataflow_replay.py",
     "hbm_replay.py",
 )

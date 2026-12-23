@@ -39,7 +39,7 @@ dataflow_dir: /abs/path/to/dataflow/<run_id>/<phase>
 `memory_topology.txt` is shared by all ranks of one run; each rank reads `rank_<r>` using
 `generator->id`. Since `spec-v1.1-stack`, HBM/HBF capacity and bandwidth follow the stack
 split, so every memory mode gets its own dataflow directory and workload copy. Without
-the header field the runtime falls back to the legacy layer-level weight gating.
+the header field the run is explicitly on the frozen `legacy` branch; the `dataflow` branch fails closed instead of silently falling back.
 
 ## 3. tensor_table.txt
 
@@ -180,13 +180,13 @@ combined run. That option emits a separate `core_162.executable_df_pd_baseline.j
 for `run_core_matrix.py --executable-manifest`. For independent phase runs, use
 `--separate-phases` and the standalone executable manifest.
 
-`scripts/hbf/generate_pd_dataflow.py` produces one workload for two equal TP
+`scripts/hbf/moe/generate_pd_dataflow.py` produces one workload for two equal TP
 groups with EP=1. The first half of the GPU ranks run prefill. The second half
 runs the decode steps in order. The model must have a whole number of KV heads
 per TP rank. This mode uses one uncached request and one ns-3 thread.
 
 ```bash
-python3 scripts/hbf/generate_pd_dataflow.py \
+python3 scripts/hbf/moe/generate_pd_dataflow.py \
   --model-config results/hbf/configs/model_configs/llama3-70b.json \
   --network results/hbf/configs/topologies/A1_B1/network.txt \
   --prompt-tokens 2048 --decode-steps 2 \
@@ -236,16 +236,16 @@ pure-compute nanoseconds.
 
 ```bash
 # 1) pure-compute roofline + workloads
-python3 scripts/hbf/generate_core_workloads.py --gpu b200
+python3 scripts/hbf/dse/generate_dataflow_4d.py --model-config results/hbf/configs/model_configs/kimi-k3.1-pro.json --model-id kimi_k31 --phase decode --output results/hbf/.tmp/4d_assets
 
 # 2) dataflow manifests + workload copies carrying dataflow_dir
-python3 scripts/hbf/generate_dataflow.py --sku-suffix _b200
+python3 scripts/hbf/engine/generate_dataflow.py --sku-suffix _b200
 
 # 2b) optional: cut each weight block into N page-aligned slices (decode only by
 #     default) so an op can start before its last slice lands. N=1 keeps the
 #     manifest byte-identical; N>1 appends _cN to the tree and writes
 #     chunk_manifest.json next to the tables
-python3 scripts/hbf/generate_dataflow.py --sku-suffix _b200 --weight-chunk-count 8
+python3 scripts/hbf/engine/generate_dataflow.py --sku-suffix _b200 --weight-chunk-count 8
 
 # 3) run (HBF_ONLY with statistics)
 SIMAI_HBF_CONFIG=.../resolved/A1_B1/dense/HBF_ONLY/b1/none.conf \
@@ -264,8 +264,8 @@ Artifacts:
 Negative regression:
 
 ```bash
-python3 scripts/hbf/test_dataflow_schema.py
-python3 scripts/hbf/test_op_overlap.py
+python3 scripts/hbf/tests/test_dataflow_schema.py
+python3 scripts/hbf/tests/test_op_overlap.py
 ```
 
 `test_op_overlap.py` builds a synthetic single-op case and checks the overlap
@@ -304,3 +304,37 @@ charged a second time by the graph. A node whose `timing_scope` is
 scheduler calls `MemoryRouter::AuditOpInputs` for byte accounting only and
 does not gate or advance the memory calendar. See
 [moe-communication.md](moe-communication.md).
+
+## 12. Prefix cache KV accounting
+
+Continuous-batching traces keep the full context length in `input_toks`; prefix
+hits are no longer modeled by shrinking the prompt or by a single global
+`shared_tok` pool. Each request must carry block-aligned prefix identity
+(`prefix_id` / `prefix_keys`, `prefix_source` in `session_chain|block_hash|derived`)
+whenever `cached_toks > 0`.
+
+- `prefix_keys` indexes the shared prefix blocks of the request; `cached_toks`
+  is the requested, block-aligned hit count.
+- `scripts/hbf/engine/prefix_cache.py::PrefixKVCache` is a bounded LRU cache of
+  shared prefix blocks. Active requests pin matched blocks; unpinned blocks may
+  be evicted for admission/decode growth; shared blocks are counted once.
+- The scheduler (`vllm_cb_scheduler.py` and the P/D pool scheduler) computes the
+  realized hit from resident blocks. Requested-but-missing or evicted blocks are
+  recomputed and their KV consumes capacity; `input_toks` is never shortened.
+- High-fidelity runs fail closed when `cached_toks > 0` lacks prefix identity or
+  uses `prefix_source=derived`; exploratory runs must pass
+  `allow_derived_prefix=True` explicitly.
+- Metrics record `prefix_hit_tokens_requested`, `prefix_hit_tokens_realized`,
+  `prefix_hit_rate_realized`, `prefix_recompute_tokens`,
+  `prefix_cache_evictions`, `prefix_resident_blocks` and
+  `max_distinct_active_prefixes`. DSE policies' `prefix_cache_hit_rate` is a
+  deterministic prefix-group shape knob, not a free KV discount.
+- Sparse-attention page granularity is single-sourced from the calibrated
+  `SurrogateProfile.page_size` (Kimi K3.1: 16 tokens): `StepDynamicSnapshot.page_tokens`
+  carries it, `heterogeneous_dataflow.build_heterogeneous_rank_plan` fails closed on
+  a conflicting `page_tokens` argument, and `generate_dataflow_4d` rejects any
+  override that differs from `profile.page_size`.
+- Shared sparse page keys must encode the block-aligned prefix/session identity
+  (`prefix_keys[pid]` / `prefix_id#b<pid>`); bare numeric page ids may not be
+  merged across sessions. Private suffix pages stay request-scoped, and shared vs
+  private key namespaces are disjoint.

@@ -14,8 +14,8 @@ import math
 from pathlib import Path
 
 import capacity_ledger
-import generate_core_workloads as core
-import generate_dataflow as dataflow
+from legacy import generate_core_workloads as core
+from legacy import generate_dataflow as dataflow
 import generate_experiment_assets as assets
 import gpu_stack_model
 from moe_execution_graph import load_graph_tsv, write_graphs

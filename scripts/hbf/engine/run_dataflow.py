@@ -67,7 +67,7 @@ def run_simulator(args, output, workload, topology, config, extra, expected_flow
     output.mkdir(parents=True, exist_ok=True)
     record = diagnostics if diagnostics is not None else {}
     record.update(
-        status="ok", error=None, entrypoint="dataflow", backend="ns3",
+        branch="dataflow", status="ok", error=None, entrypoint="dataflow", backend="ns3",
         binary=str(args.simulator.resolve()), mtu=1024, timeout_s=args.timeout,
         trace=any(extra.get(key) for key in (
             "SIMAI_DATAFLOW_TRACE", "SIMAI_DATAFLOW_NETWORK_TRACE")),
@@ -184,6 +184,8 @@ def capture(args, row, output, *, persist=True):
     # single-block path, none disables prefetch entirely (A/B baseline), and
     # full is the multi-block + KV/HBM-lookahead policy.
     policy = str(row.get("prefetch_policy") or "").strip()
+    if policy == "legacy":
+        raise ValueError("prefetch_policy='legacy' is not allowed on the DataFlow branch")
     if policy:
         if policy == "none":
             extra["SIMAI_DATAFLOW_PREFETCH"] = "0"

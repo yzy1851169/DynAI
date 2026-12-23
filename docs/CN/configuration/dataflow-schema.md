@@ -33,7 +33,7 @@ dataflow_dir: /abs/path/to/dataflow/<run_id>/<phase>
   rank_1/...
 ```
 
-`memory_topology.txt` 由同一 run 的所有 rank 共享；`rank_<r>` 由该 rank 的 C++ 进程按 `generator->id` 读取。自 `spec-v1.1-stack` 起，HBM/HBF 容量与带宽随 stack split 变化，因此每个 memory mode 使用独立的 dataflow 目录与 workload 副本。没有 `dataflow_dir` 字段时，运行期完全退回旧的层粒度权重门控。
+`memory_topology.txt` 由同一 run 的所有 rank 共享；`rank_<r>` 由该 rank 的 C++ 进程按 `generator->id` 读取。自 `spec-v1.1-stack` 起，HBM/HBF 容量与带宽随 stack split 变化，因此每个 memory mode 使用独立的 dataflow 目录与 workload 副本。没有 `dataflow_dir` 字段时，运行期只能显式走冻结的 `legacy` 分支；`dataflow` 分支缺少 schema v1 资产会直接 fail-closed，不静默回落。
 
 ## 3. tensor_table.txt
 
@@ -165,14 +165,14 @@ prefetch_wasted_bytes,prefetch_evicted_bytes,prefetch_balance_bytes
 
 ```bash
 # 1) 纯 compute roofline + workload
-python3 scripts/hbf/generate_core_workloads.py --gpu b200
+python3 scripts/hbf/dse/generate_dataflow_4d.py --model-config results/hbf/configs/model_configs/kimi-k3.1-pro.json --model-id kimi_k31 --phase decode --output results/hbf/.tmp/4d_assets
 
 # 2) dataflow 清单 + 带 dataflow_dir 的 workload 副本
-python3 scripts/hbf/generate_dataflow.py --sku-suffix _b200
+python3 scripts/hbf/engine/generate_dataflow.py --sku-suffix _b200
 
 # 2b) 可选：把每个权重块按页对齐切成 N 片（默认只切 decode），使算子可在最后一片到达前
 #     启动。N=1 时清单逐字节不变；N>1 会在树名后加 _cN 并在表旁写 chunk_manifest.json
-python3 scripts/hbf/generate_dataflow.py --sku-suffix _b200 --weight-chunk-count 8
+python3 scripts/hbf/engine/generate_dataflow.py --sku-suffix _b200 --weight-chunk-count 8
 
 # 3) 运行（示例：HBF_ONLY，开启统计）
 SIMAI_HBF_CONFIG=.../resolved/A1_B1/dense/HBF_ONLY/b1/none.conf \
@@ -191,8 +191,8 @@ bin/SimAI_simulator -w .../workloads/core_b200_df/.../prefill.txt \
 负例回归：
 
 ```bash
-python3 scripts/hbf/test_dataflow_schema.py
-python3 scripts/hbf/test_op_overlap.py
+python3 scripts/hbf/tests/test_dataflow_schema.py
+python3 scripts/hbf/tests/test_op_overlap.py
 ```
 
 `test_op_overlap.py` 用合成单 op 校验重叠门控：串行 = `mem + compute`、`alpha=1` 等于 `max(mem, compute)`、分片流落在 `首片 + compute`、计费字节不变，以及越界 `chunk` 索引 fail-closed。
@@ -218,3 +218,16 @@ python3 scripts/hbf/test_op_overlap.py
 时长中包含设备内存时间，因此 Scheduler 只调用
 `MemoryRouter::AuditOpInputs` 做字节审计，不再阻塞或推进内存日历。参见
 [moe-communication.md](moe-communication.md)。
+
+## 12. Prefix 缓存 KV 账本
+
+连续批处理 trace 必须保留完整上下文长度 `input_toks`；prefix hit 不得通过缩短
+prompt 或单一全局 `shared_tok` 池来近似。只要 `cached_toks > 0`，请求必须携带按
+block 对齐的前缀身份（`prefix_id` / `prefix_keys`，`prefix_source` 为
+`session_chain|block_hash|derived`）。
+
+- `prefix_keys` 是该请求共享前缀块的 key 链；`cached_toks` 是请求的 block 对齐命中量（requested），不是免费 KV。
+- `scripts/hbf/engine/prefix_cache.py::PrefixKVCache` 是有容量上限的共享前缀块 LRU 缓存：活跃请求 pin 已命中的块，未引用块可被准入/decode 增长驱逐，同前缀共享块只计一份容量。
+- `vllm_cb_scheduler.py` 与 P/D 调度器根据当前驻留块计算 realized hit；未驻留或被驱逐的前缀需要重算 prefill 并占用 KV 容量；完整上下文长度不变。
+- 高精度路径对 `cached_toks > 0` 却缺少前缀身份、或 `prefix_source=derived` 的 trace fail-closed；探索性运行必须显式传 `allow_derived_prefix=True`。
+- 指标区分 `prefix_hit_tokens_requested` / `prefix_hit_tokens_realized` / `prefix_hit_rate_realized`，并记录 `prefix_recompute_tokens`、`prefix_cache_evictions`、`prefix_resident_blocks` 与 `max_distinct_active_prefixes`；DSE 的 `prefix_cache_hit_rate` 只定义确定性 prefix group 形态，不是 KV 免费折扣。

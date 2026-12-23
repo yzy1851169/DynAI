@@ -1461,12 +1461,17 @@ def main():
         "default and measured 1.4-2.3x faster on b1/b16/b64. Use this flag to "
         "reproduce packet-level-only results bit for bit",
     )
+    parser.add_argument(
+        "--branch",
+        choices=("dataflow", "legacy"),
+        default="dataflow",
+        help="Explicit execution branch. dataflow requires schema-v1 DataFlow assets; "
+        "legacy is the frozen non-DataFlow path and must be requested explicitly.",
+    )
     args = parser.parse_args()
     if args.executable_manifest is None:
         args.executable_manifest = PD_MANIFEST
-    args.high_fidelity = re.search(
-        r"_df_(?:high_fidelity|pd(?:_baseline)?)(?:_c\d+)?\.jsonl$", args.executable_manifest
-    ) is not None
+    args.high_fidelity = args.branch == "dataflow"
 
     # MTU policy gate (AGENTS.md §1). Measured on an identical 16-GPU AllToAll
     # with 10x cross-node oversubscription: at MTU 32768 a 1 MB flow is only 32
@@ -1548,6 +1553,21 @@ def main():
     if args.high_fidelity and not os.path.isfile(executable_path):
         parser.error("high-fidelity assets missing; run scripts/hbf/generate_dataflow.py")
     exec_rows = load_jsonl(executable_path)
+    if args.branch == "dataflow":
+        from branch_gate import BranchGateError, validate_dataflow_manifest_row
+        invalid = []
+        for row in exec_rows:
+            try:
+                validate_dataflow_manifest_row(
+                    row, context=f"{row.get('run_id')}/{row.get('phase')}"
+                )
+            except (BranchGateError, KeyError, ValueError) as exc:
+                invalid.append(f"{row.get('run_id')}: {exc}")
+        if invalid:
+            parser.error(
+                "DataFlow branch gate rejected manifest rows; refusing legacy "
+                "or incomplete schema-v1 assets: " + "; ".join(invalid[:5]) +
+                ". Use --branch legacy explicitly for the frozen legacy path.")
     if args.filter:
         exec_rows = [row for row in exec_rows if args.filter in row["run_id"]]
     excludes = [item.strip() for item in args.exclude.split(",") if item.strip()]

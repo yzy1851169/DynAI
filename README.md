@@ -1,296 +1,163 @@
 <p align="left">
-    <a href="README_CN.md">中文</a>&nbsp ｜ &nbspEnglish&nbsp ｜ &nbsp<a href="README.ja.md">日本語</a>
+  English &nbsp;|&nbsp; <a href="README_CN.md">中文</a>
 </p>
 
-# SimAI
+# DynAI
 
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![NSDI'25](https://img.shields.io/badge/NSDI'25-SimAI-blue.svg)](https://ennanzhai.github.io/pub/nsdi25spring-simai.pdf)
+[![Version](https://img.shields.io/badge/version-v0.2.0-blue.svg)](CHANGELOG.md)
+[![Upstream](https://img.shields.io/badge/built%20on-aliyun%2FSimAI-orange.svg)](https://github.com/aliyun/SimAI)
 
-> **Self-Contained Extended Distribution**: This repository is built on top of upstream [aliyun/SimAI](https://github.com/aliyun/SimAI) (baseline `a57d765`) and vendors `ns-3-alibabacloud`, `SimCCL`, and `aicb` directly into one monorepo (no `git submodule update` required).
-> Key extensions include **HBF & CPU multi-tier memory modeling** ([HBF Guide](./docs/configuration/hbf-model.md)), **Dataflow & native multi-request serving** ([Dataflow Schema](./docs/configuration/dataflow-schema.md)), **MoE compute/communication graph scheduling** ([MoE Guide](./docs/configuration/moe-communication.md)), **ns-3 Wormhole/PFC/sub-ns & B200 NVLS enhancements**, and core Python/C++ tooling ([`scripts/hbf/README.md`](./scripts/hbf/README.md)). See [CHANGELOG.md](./CHANGELOG.md) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for details.
+**DynAI** is an open-source, high-fidelity full-stack simulator for **dynamic LLM training and serving** across **heterogeneous multi-tier memory hierarchies (HBM + HBF + Host DRAM)**, **operator-level 4-D DataFlow execution**, **Mixture-of-Experts (MoE) communication graphs**, and **packet-level cluster fabrics (ns-3 / NVLink / RDMA)**.
 
-# Latest News
+> **Upstream Lineage & Self-Contained Layout**: DynAI is an independent open-source research project built on top of [Alibaba Cloud SimAI](https://github.com/aliyun/SimAI) (baseline `a57d765`). All required upstream components (`ns-3-alibabacloud`, `SimCCL`, `aicb`, `astra-sim-alibabacloud`, `vidur-alibabacloud`) are vendored directly into this monorepo—**no `git submodule update` is required**. See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) and [CHANGELOG.md](./CHANGELOG.md) for full attribution and release history.
 
-### Recent Updates
+---
 
-- [2026/09] SimAI-CLEM -- Support for running large-scale CCL with a small number of GPUs for performance diagnosis and tuning. For detailed instructions on running SimAI-CLEM, please refer to [https://github.com/aliyun/SimAI-CLEM](https://github.com/aliyun/SimAI-CLEM). The SimAI-CLEM code is divided into the following two parts:
-  - The first part is located at https://github.com/aliyun/ns-3-alibabacloud/tree/dev/clem, which contains the incremental development for ns-3.
-  - The second part is in SimAI-CLEM, which contains the adaptation for CCL to support running large-scale CCL with a small number of GPUs.
+## Core Capabilities
 
-- [2026/08] **SimAI 1.7 Released!** Key updates:
-  - [SimCCL](https://github.com/aliyun/SimCCL): Updated to NCCL v2.30, decoupled from the SimAI main repository, and able to generate the flow model standalone for offline analysis.
+### 1. HBF & Multi-Tier Memory Hierarchy
+- **High Bandwidth Flash (HBF) Subsystem** (`astra-sim-alibabacloud/astra-sim/system/hbf/`): Cycle-accurate modeling of `HBFNandArray` (per-bank Sense engine & LRU page cache), `HBFHostInterface` (per-channel bandwidth calendars), `HBFController`, `HBFMocsQueue`, and `NodeHBFPool`.
+- **Stack-Split & Capacity Ledger v2** (`scripts/hbf/engine/capacity_ledger.py`, `scripts/hbf/configs/gpu_stack_skus.json`): Single-source-of-truth per-GPU HBM budget accounting across resident weights, KV cache, staging, and activations under `HBM_ONLY`, `HBM_HBF_HYBRID`, and `HBF_ONLY` stack splits.
+- **Calibrated HBM & Host DRAM Tiers** (`astra-sim-alibabacloud/astra-sim/system/memory/`): `HbmCalibratedModel`, `HbmController`, `CpuDramTier`, `GPUWeightCache`, `MemoryRouter`, and dependency-driven `PrefetchScheduler`.
 
-- [2026/04] **SimAI 1.6 Released!** Key updates:
-  - GPU memory modeling for inference simulation (parameter counting & KV cache).
-  - Linear interpolation for decode time estimation (replacing nearest-neighbor).
-  - Prefill-Decode Disaggregation memory planning (independent budgets for Prefill/Decode).
+### 2. 4-D DataFlow & Operator-Level Execution
+- **Schema-v1 DataFlow Manifest** ([`docs/configuration/dataflow-schema.md`](./docs/configuration/dataflow-schema.md)): Decouples compute from per-operator tensor inputs, authoritative home tiers, cacheability, chunked weight streaming, and op-internal compute/memory overlap (`SIMAI_OP_OVERLAP_ALPHA`).
+- **Two-Branch Contract & Fail-Closed Gating** (`scripts/hbf/engine/branch_gate.py`): Strictly separates the active high-fidelity `dataflow` branch (schema-v1 `dataflow_dir` + ns-3 `MTU=1024` capture / offline `dataflow_replay`) from frozen `legacy` compatibility entrypoints—never silently falling back.
+- **4-D Dynamicity & Heterogeneous Plans** (`scripts/hbf/engine/four_d_input.py`, `heterogeneous_dataflow.py`, `dynamic_trace_provider.py`, `workload_registry.py`): Supports multi-dimensional workload dynamicity, heterogeneous rank plans, and unified trace ingestion.
 
-- [2025/12] **SimAI 1.5 Released!** This release brings end-to-end simulation for multi-request **inference** workloads. Key features include:
+### 3. Native Multi-Request Serving & Bounded Prefix KV Cache
+- **Continuous Batching & PD Disaggregation** (`scripts/hbf/engine/vllm_cb_scheduler.py`, `pd_disagg_scheduler.py`, `NativeDataflowServing`): Models multi-request serving with KV block admission, preemption, decode-anchor interpolation, and Prefill-Decode (PD) disaggregated pools.
+- **Prefix-Aware KV Accounting** (`scripts/hbf/engine/prefix_cache.py::PrefixKVCache`): Bounded LRU shared prefix block cache with block-aligned `prefix_id` / `prefix_keys`, active-request pinning, eviction, and separate reporting of requested vs. realized hits and recompute tokens.
+- **Unified Sparse-Attention Page Contract**: Single-sourced `page_tokens` granularity with disjoint shared-prefix and private-suffix page namespaces.
 
-  - **Advanced Inference Simulation:** Model complex scenarios with Prefill/Decode separation.
-  - **Modern Model Support:** Now includes DeepSeek, Qwen3Moe and Qwen3Next. See [AICB's README](./aicb/README.md) for more detailed information.
-  - **Request Scheduling:** Request scheduling is now handled by a component adapted from Microsoft's [Vidur](https://github.com/microsoft/vidur). See [Vidur-Alibabacloud's README](./vidur-alibabacloud/README.md) for more detailed information.
+### 4. MoE Execution Graph & Network Backend Enhancements
+- **Explicit MoE Graphs** (`astra-sim-alibabacloud/astra-sim/workload/Moe*`, `scripts/hbf/moe/`, `aicb/`): Models hierarchical EP/TP collective graphs, GEMM/comm profiling, PD disaggregated MoE composition, and explicit EP training workload generation.
+- **ns-3 & SimCCL Optimizations** (`ns-3-alibabacloud/`, `SimCCL/`): Wormhole steady-state fast-forward kernel, on-demand switch PFC table allocation, memoized `TypeId` lookup, sub-nanosecond `txTime` / QP pacing remainder accumulator, lossless B200 NVLink headroom provisioning, B200 NVLS collective support, and `TP=1` 1-rank group synthesis.
 
-- [2025/11] [AICB](https://github.com/aliyun/aicb/tree/master) now supports generating **prefill/decode** inference workloads for **DeepSeek**, **Qwen3-MoE** and **Qwen3-Next**.
+---
 
-- [2025/09] [AICB](https://github.com/aliyun/aicb/tree/master) now supports generating training workloads for DeepSeek. Thanks to [@parthpower](https://github.com/parthpower) for this contribution.
+## Repository Layout
 
-- [2025/06] The code of SimCCL is first released in the branch [SimCCL](https://github.com/aliyun/SimAI/tree/SimCCL) and will be released in SimCCL repository soon.
+| Path | Description |
+|---|---|
+| `astra-sim-alibabacloud/` | Core C++ simulation engine with DynAI HBF/HBM memory, DataFlow runtime, MoE scheduler, and native serving extensions |
+| `scripts/hbf/` | Modular Python/C++ tooling for 4-D DataFlow, prefix cache, serving schedulers, MoE graphs, microbenchmarks, and unit tests ([`scripts/hbf/README.md`](./scripts/hbf/README.md)) |
+| `ns-3-alibabacloud/` | Vendored ns-3 RDMA/NVLink packet-level backend with Wormhole, PFC, and B200 enhancements |
+| `SimCCL/` | Vendored collective communication library (NCCL v2.30-based) with B200 NVLS and standalone analyzer |
+| `aicb/` | Vendored AI Communication Benchmark workload generator with explicit EP collective support |
+| `vidur-alibabacloud/` | Vendored inference request scheduling component and tests |
+| `docs/` | Configuration guides (HBF, DataFlow schema, MoE, env vars) and upstream SimAI baseline tutorials |
+| `scripts/build.sh` | Unified build script for `ns3`, `analytical`, and `phy` targets |
 
-**We warmly welcome contributions from the community!** If you are interested in helping shape the future of SimAI, please feel free to open an issue to discuss your ideas or submit a pull request.
+---
 
+## Quickstart
 
-<div align="center">
-🎯 <b>Events & Community Engagement</b> 🎯
+### 1. Clone
 
-### 📅 Upcoming Events
+```bash
+git clone https://github.com/yzy1851169/DynAI.git
+cd DynAI
+```
 
-| Date | Event | Location | Content | Type |
-|:----:|:----- |:-------- |:------- |:----:|
-| --   |       |          |         |      |
+*(All components are vendored directly—no `git submodule update` is needed.)*
 
-### 🌟 Past Events
+### 2. Build
 
-| Date             | Event                                                                    | Location                | Content                                                  | Type          |
-|:----------------:|:------------------------------------------------------------------------ |:----------------------- |:-------------------------------------------------------- |:-------------:|
-| Aug 14, 2026     | SimAI 1.7                                                                | 🌐 Online               | The release of SimAI 1.7                                 | 💻 Virtual    |
-| Apr 23, 2026     | SimAI 1.6                                                                | 🌐 Online               | The release of SimAI 1.6                                 | 💻 Virtual    |
-| Dec 30, 2025     | SimAI 1.5                                                                | 🌐 Online               | The release of SimAI 1.5                                 | 💻 Virtual    |
-| Jun 4, 2025      | The first workshop of the SimAI community                                | 📍 Peking University    | Three talks from community contributors                  | 🎓 On-site    |
-| May 24, 2025     | The 28th Chinasys workshop                                               | 📍 Chongqing University | An invited talk about SimAI                              | 🎓 On-site    |
-| Dec 27, 2024     | SimAI Technical Presentation                                             | 📍 Beihang University   | SimAI Technical Sharing & Discussion                     | 🎓 On-site    |
-| Dec 6, 2024      | HKUST Technical Workshop                                                 | 📍 HKUST(GZ)            | SimAI Technical Sharing & Discussion                     | 🎓 On-site    |
-| Dec 5, 2024      | [Bench'24 Conference](https://mp.weixin.qq.com/s/STic_E12xMhZRxhzK9wRnw) | 📍 Guangzhou            | SimAI Tutorial & Deep-dive Session                       | 🎓 On-site    |
-| Nov 26, 2024     | SimAI Community Live Stream                                              | 🌐 Online               | Interactive Technical Discussion & Demo (400+ Attendees) | 💻 Virtual    |
-| Nov 15, 2024     | Technical Workshop                                                       | 📍 Thousand Island Lake | SimAI Offline Technical Exchange                         | 🎯 On-site    |
-| Oct 18, 2024     | Guest Lecture                                                            | 📍 Fudan University     | SimAI Tutorial & Public Course                           | 🎓 On-site    |
-| Sept 24-26, 2024 | CCF HPC China 2024                                                       | 📍 Wuhan                | SimAI Introduction & Technical Presentation              | 🎤 Conference |
+See the full [Installation Guide](./docs/getting_started/installation.md) for prerequisites (Linux, GCC 9.4+, CMake 3.14+, Python 3.10+, no `ninja`).
 
-</div>
+```bash
+# Build full-stack ns-3 simulator -> bin/SimAI_simulator
+./scripts/build.sh -c ns3
+
+# Build fast analytical simulator -> bin/SimAI_analytical
+./scripts/build.sh -c analytical
+
+# (Optional) Build C++ DataFlow replay Python extension
+bash scripts/hbf/cpp/build_dataflow_replay_cpp.sh
+
+# (Optional) Build standalone SimCCL analyzer
+cd SimCCL/standalone && bash build.sh v2.30 && cd ../..
+```
+
+### 3. Verify
+
+```bash
+# Run core Python unit tests
+pytest scripts/hbf/tests/ -q
+
+# Run an 8-GPU single-node ns-3 smoke test
+python3 ./astra-sim-alibabacloud/inputs/topo/gen_Topo_Template.py \
+  --ro -g 8 -gt H20 -bw 200Gbps -nvbw 2400Gbps
+
+./bin/SimAI_simulator -t 8 \
+  -w ./example/microAllReduce.txt \
+  -n ./Rail_Opti_SingleToR_8g_8gps_200Gbps_H20 \
+  -c ./astra-sim-alibabacloud/inputs/config/SimAI.conf
+```
 
 ---
 
 ## Documentation
 
-See [Tutorial](./docs/Tutorial.md) for full documentation.
+### DynAI Guides
+- [Installation Guide](./docs/getting_started/installation.md) ([中文](./docs/CN/getting_started/installation.md))
+- [HBF Read-Path & Capacity Ledger Model](./docs/configuration/hbf-model.md)
+- [Operator-Level DataFlow Schema (v1), Prefix Cache & Sparse Pages](./docs/configuration/dataflow-schema.md) ([中文](./docs/CN/configuration/dataflow-schema.md))
+- [MoE Execution Graph & Communication Modeling](./docs/configuration/moe-communication.md)
+- [Environment Variables Reference](./docs/configuration/env-variables.md)
+- [Build Options](./docs/configuration/build-options.md)
+- [Python/C++ Tooling (`scripts/hbf`)](./scripts/hbf/README.md)
+
+### Upstream SimAI Baseline References
+- [Quickstart (Upstream SimAI)](./docs/getting_started/quickstart.md)
+- [SimAI End-to-End Tutorial](./docs/Tutorial.md) ([中文](./docs/CN/Tutorial.md))
+- Component READMEs: [`aicb/README.md`](./aicb/README.md), [`SimCCL/README.md`](./SimCCL/README.md), [`vidur-alibabacloud/README.md`](./vidur-alibabacloud/README.md)
 
 ---
 
-# Table of Contents
+## Reproducing Paper Results
 
-- [SimAI Overview](#simai-overview)
-  - [Introduction](#introduction)
-  - [Components](#components)
-  - [Scenario](#scenario)
-  - [Citation](#citation)
-- [Quick Start](#quick-start)
-  - [Setup](#setup)
-  - [Use SimAI-Analytical](#use-simai-analytical)
-  - [Use SimAI-Simulation](#use-simai-simulation)
-  - [Use SimCCL](#use-simccl)
-  - [Use Multi-requests Inference Simulation](#use-multi-requests-inference-simulation)
+Reproducible artifact scripts, benchmark configurations, and tagged release checkpoints for accompanying DynAI publications will be indexed here upon paper release.
 
-# SimAI Overview
+---
 
-## Introduction
+## Issues & Support
 
-**SimAI** is the industry's first full-stack, high-precision **Sim**ulator for **AI** large-scale **inference** and **training**. It provides detailed modeling and simulation of the entire LLM training process, encompassing framework, collective communication, network layers, and more. This comprehensive approach offers end-to-end performance data, enabling researchers to:
+Please report bugs, feature requests, and questions regarding **DynAI** directly on **this repository's Issue Tracker**. Do not open DynAI-specific issues on the upstream `aliyun/SimAI` repository.
 
-- Analyze inference/training process details
-- Evaluate the time consumption of AI tasks under specific conditions
-- Evaluate E2E performance gains from various algorithmic optimizations including:
-  - Framework parameters settings
-  - Collective communication algorithms
-  - NCCL environment variables
-  - Network transmission protocols
-  - Congestion control algorithms
-  - Adaptive routing algorithms
-  - Scale-up/out network topology modifications
-  - ...
-
-## Components
-
-<pre>
-        |--- <a href="https://github.com/aliyun/aicb">AICB</a>
-SimAI --|--- <a href="https://github.com/aliyun/SimCCL">SimCCL</a>
-        |--- <a href="https://github.com/aliyun/SimAI/tree/master/astra-sim-alibabacloud">astra-sim-alibabacloud</a>
-        |--- <a href="https://github.com/aliyun/ns-3-alibabacloud">ns-3-alibabacloud</a>
-        |--- vidur-alibabacloud
-</pre>
-
-Building on pure simulation capabilities, SimAI has evolved into a versatile full-stack toolkit comprising four components ([aicb](https://github.com/aliyun/aicb), [SimCCL](https://github.com/aliyun/SimCCL), [astra-sim-alibabacloud](https://github.com/aliyun/SimAI/tree/master/astra-sim-alibabacloud), [ns-3-alibabacloud](https://github.com/aliyun/ns-3-alibabacloud)). These components can be combined in various ways to achieve different functionalities. Below, we present the main usage scenarios for SimAI. We encourage users to explore even more possibilities with this powerful tool.
-
-Below is the architecture diagram of the SimAI Simulator:
-![SimAI_Arc](./docs/images/SimAI_Arc.png)
-
-astra-sim-alibabacloud is extended from [astra-sim](https://github.com/astra-sim/astra-sim/tree/ASTRA-sim-1.0). We are grateful to the astra-sim team for their excellent work and open-source contribution. We have integrated NCCL algorithms and added some new features.
-
-## Scenario
-
-SimAI supports three major operation modes to meet different simulation requirements:
-
-**SimAI-Analytical** offers fast simulation by abstracting network communication details using bus bandwidth (busbw) to estimate collective communication time. The current open-source binary computes busbw automatically from `-nv`/`-nic`/`-n_p_s` (the default, shown below). Note: the user-defined `busbw.yaml` path (`-busbw`) is not wired in the current open-source analytical binary; refer to earlier SimAI versions for that workflow.
-
-**SimAI-Simulation** provides full-stack simulation with fine-grained network communication modeling. It leverages NS3 or other network simulators (NS3 currently open-sourced) to achieve detailed simulation of all communication behaviors, aiming for high-fidelity reproduction of actual training environments.
-
-**SimAI-Physical** *(Beta)* enables physical traffic generation for CPU RDMA cluster environments. This mode generates NCCL-like traffic patterns, allowing in-depth study of NIC behaviors during LLM training. It is currently in internal testing phase.
-
-| Scenario                               | Description                                                                                         | Component Combination                                                                                                                                                                                                                                             |
-|----------------------------------------|-----------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| 1. AICB Test Suite                     | Run communication patterns on GPU clusters using AICB Test suite                                    | [AICB](https://github.com/aliyun/aicb)                                                                                                                                                                                                                            |
-| 2. AICB/AIOB Workload                  | Model compute/communication patterns of **inference**/training process to generate workload         | [AICB](https://github.com/aliyun/aicb)                                                                                                                                                                                                                            |
-| 3. Collective Comm Analyze             | Break down collective communication operations into point-to-point communication sets               | [SimCCL](https://github.com/aliyun/SimCCL)                                                                                                                                                                                                                        |
-| 4. Collective Comm w/o GPU             | Perform RDMA collective communication traffic on non-GPU clusters                                   | [AICB](https://github.com/aliyun/aicb) + [SimCCL](https://github.com/aliyun/SimCCL) + [astra-sim-alibabacloud](https://github.com/aliyun/SimAI/tree/master/astra-sim-alibabacloud)(physical)                                                                      |
-| 5. SimAI-Analytical                    | Conduct rapid AICB workload analysis and simulation on any server (ignoring underlying network details) | [AICB](https://github.com/aliyun/aicb) + [astra-sim-alibabacloud](https://github.com/aliyun/SimAI/tree/master/astra-sim-alibabacloud)(analytical)                                                                                                                 |
-| 6. SimAI-Simulation                    | Perform full simulation on any server                                                               | [AICB](https://github.com/aliyun/aicb) + [SimCCL](https://github.com/aliyun/SimCCL) + [astra-sim-alibabacloud](https://github.com/aliyun/SimAI/tree/master/astra-sim-alibabacloud)(simulation) + [ns-3-alibabacloud](https://github.com/aliyun/ns-3-alibabacloud) |
-| 7. Multi-requests Inference Simulation | Perform full multi-requests **inference** simulation using one GPU server                           | [AICB](https://github.com/aliyun/aicb) + [SimCCL](https://github.com/aliyun/SimCCL) + [vidur-alibabacloud](./vidur-alibabacloud) + [astra-sim-alibabacloud](https://github.com/aliyun/SimAI/tree/master/astra-sim-alibabacloud)(analytical/simulation)            |
+---
 
 ## Citation
 
-SimAI work has been accepted by NSDI'25 Spring, for more details, please refer to our paper below:
+If you use **DynAI** in your research, please cite this repository (see [`CITATION.cff`](./CITATION.cff); paper BibTeX will be added upon publication):
 
-*SimAI: Unifying Architecture Design and Performance Tuning for Large-Scale Large Language Model Training with Scalability and Precision.*
-
-[[pdf](https://ennanzhai.github.io/pub/nsdi25spring-simai.pdf)] / [[video](https://n.dingtalk.com/dingding/live-room/index.html?roomId=OF5BkBUXVxmgsK7x&liveUuid=305736cd-aa70-498b-8003-2b471a53decd)]
-
-We encourage innovative research and extensions based on SimAI. Welcome to join our community group or reach out via email for discussion. We may provide technical support.
-
-# Quick Start
-
-Here are some simple examples. SimAI full tutorials can be found here: [**SimAI@Tutorial**](./docs/Tutorial.md), [**aicb@Tutorial**](https://github.com/aliyun/aicb/blob/master/training/tutorial.md), [**SimCCL@Tutorial**](./SimCCL/README.md), [**ns-3-alibabacloud@Tutorial**](https://github.com/aliyun/ns-3-alibabacloud)
-
-## Setup
-
-You can follow the instructions below to quickly set up the environments and run SimAI.
-
-### From Source Code
-
-The following code has been successfully tested on GCC/G++ 9.4.0, python 3.8.10 in Ubuntu 20.04.
-
-You can use the official Ubuntu 20.04 image, and do not install ninja.
-
-(For generation workloads, it's recommended to leverage NGC container images directly.)
-
-```bash
-# Clone the repository (ns-3-alibabacloud, SimCCL, and aicb are vendored directly — no submodule init needed)
-$ git clone <your-repo-url>
-$ cd ./SimAI-release/
-
-# Compile SimAI-Analytical
-$ ./scripts/build.sh -c analytical
-
-# Compile SimAI-Simulation (ns3)
-$ ./scripts/build.sh -c ns3
+```bibtex
+@software{dynai2026,
+  title   = {DynAI: Full-Stack Simulation for Dynamic LLM Training and Serving on Multi-Tier Memory Clusters},
+  author  = {{DynAI Maintainers}},
+  year    = {2026},
+  version = {v0.2.0},
+  url     = {https://github.com/yzy1851169/DynAI}
+}
 ```
 
-## Use SimAI-Analytical
+DynAI builds upon **SimAI**, **ASTRA-sim**, **ns-3**, **NCCL/SimCCL**, and **Vidur**. If your work uses the underlying upstream simulation stack, please also consider citing the foundational SimAI paper:
 
-By default, SimAI-Analytical calculates bus bandwidth automatically:
-
-```bash
-$ ./bin/SimAI_analytical -w ./example/workload_analytical.txt -g 9216 -nv 360 -nic 48.5 -n_p_s 8 -g_p_s 8 -r example-
+```bibtex
+@inproceedings{wang2025simai,
+  title     = {SimAI: Unifying Architecture Design and Performance Tuning for Large-Scale Large Language Model Training with Scalability and Precision},
+  author    = {Wang, Xizheng and Li, Qingxu and Xu, Yichi and Lu, Gang and Li, Dan and Chen, Li and Zhou, Heyang and Link, Link and Zhai, Ennan and others},
+  booktitle = {22nd USENIX Symposium on Networked Systems Design and Implementation (NSDI '25)},
+  year      = {2025}
+}
 ```
 
-> Note: The `-busbw example/busbw.yaml` (user-defined busbw) command below is **not supported** by the current open-source analytical binary — the `-busbw` flag is not parsed, so the command prints usage and exits. It is kept here for reference; see earlier SimAI versions for the manual `busbw.yaml` workflow.
+---
 
-```bash
-$ ./bin/SimAI_analytical -w example/workload_analytical.txt -g 9216 -g_p_s 8 -r test- -busbw example/busbw.yaml
-```
+## Acknowledgments & License
 
-## Use SimAI-Simulation
+We gratefully acknowledge the authors and contributors of [Alibaba Cloud SimAI](https://github.com/aliyun/SimAI), [ASTRA-sim](https://github.com/astra-sim/astra-sim), [ns-3](https://www.nsnam.org/), [NVIDIA NCCL](https://github.com/NVIDIA/nccl), and [Microsoft Vidur](https://github.com/microsoft/vidur).
 
-```bash
-# Create network topo
-$ python3 ./astra-sim-alibabacloud/inputs/topo/gen_Topo_Template.py -topo Spectrum-X -g 128 -gt A100 -bw 100Gbps -nvbw 2400Gbps
-
-# Running
-$ AS_SEND_LAT=3 AS_NVLS_ENABLE=1 ./bin/SimAI_simulator -t 16 -w ./example/microAllReduce.txt -n ./Spectrum-X_128g_8gps_100Gbps_A100 -c astra-sim-alibabacloud/inputs/config/SimAI.conf
-```
-
-## Use SimCCL
-
-SimCCL can be used independently to analyze collective communication flow decomposition without running full network simulation:
-
-```bash
-# Build SimCCL standalone binary
-$ cd SimCCL/standalone
-$ bash build.sh v2.30
-
-# Single collective operation analysis
-$ ./build/simccl-standalone --op AllReduce --size 4194304 \
-    --nRanks 8 --nNodes 1 --gpus_per_node 8 --gpu_type H20
-
-# Workload file mode
-$ ./build/simccl-standalone -w ../../example/microAllReduce.txt \
-    --nRanks 16 --nNodes 2 --gpus_per_node 8 --gpu_type H20
-```
-
-Output: `ncclFlowModel_detailed_flows.csv` — point-to-point flow decomposition of collective operations.
-
-For detailed documentation, see [SimCCL README](./SimCCL/README.md).
-
-## Use Multi-requests Inference Simulation
-
-For detailed information, please refer to the [README](./vidur-alibabacloud/README.md) file in the `vidur-alibabacloud` directory. This module leverages AICB to profile the computation time of **inference** workloads. Due to its reliance on specific hardware-accelerated libraries like DeepGEMM and FlashMLA, it is exclusively compatible with NVIDIA GPUs based on the **Hopper (SM90)** and **Blackwell (SM100)** architectures.
-
-```bash
-# Build from Dockerfile
-docker build -t image:latest .
-docker run --gpus all -it --rm image:latest
-```
-
-**Note:** Please add `ENV FLASH_MLA_DISABLE_SM100=1` to Dockerfile if using Hopper GPUs.
-
-To quickly validate all supported inference scenarios (Qwen3-Next-80B, DeepSeek-671B, Qwen3-MoE-235B), use the bundled 4-scenario test suite:
-
-```bash
-# Prerequisites: conda activate vidur
-bash vidur-alibabacloud/examples/vidur-ali-scenarios/run_scenarios.sh --all
-# Or run a single scenario:
-bash vidur-alibabacloud/examples/vidur-ali-scenarios/run_scenarios.sh --scenario 1
-```
-
-> **Prerequisites:** Requires `conda activate vidur` environment. See [Environment Setup](./vidur-alibabacloud/README.md#-environment-setup) for details.
->
-> For detailed scenario configuration table and output file descriptions, see [Vidur-AlibabaCloud README](./vidur-alibabacloud/README.md#4-scenario-configuration).
-
-# Acknowledgments
-
-A huge thanks to the following people and organizations who have contributed to this project:
-
-- TianHao Fu (Peking University) and [TELOS-syslab](https://github.com/TELOS-syslab/)
-- Parth Parikh (KEYSIGHT)
-- Sarah-Michelle Hammer & Ziyi Wang (TU-Berlin)
-- Xinyue Li (BUPT)
-- Tong Chen (Zhejiang University)
-- Ming Wang (BUPT)
-- Tao Jiang (Institute of Computing Technology, Chinese Academy of Sciences)
-
-...and many other individual contributors from the community (See the [Contributors to aliyun/SimAI](https://github.com/aliyun/SimAI/graphs/contributors)).
-
-We also thank Chenning Li (MIT CSAIL) who initiated the cooperation on integrating SimAI into [M4](https://github.com/netiken/m4), a new, innovative simulator.
-
-**This project still welcomes more contributions and suggestions.**
-
-# Contributing
-
-We welcome all contributions! Please read the following guides before getting started:
-
-| | |
-|---|---|
-| [Contributing Guide](./CONTRIBUTING.md) | How to submit issues and pull requests |
-| [Security Policy](./SECURITY.md) | How to report security vulnerabilities |
-| [Code of Conduct](./CODE_OF_CONDUCT.md) | Our community standards |
-| [Changelog](./CHANGELOG.md) | Version history from v1.5 onwards |
-
-# Contact us
-
-Please email Gang Lu (yunding.lg@alibaba-inc.com), Feiyang Xue (xuefeiyang.xfy@alibaba-inc.com) or Qingxu Li (qingxu.lqx@alibaba-inc.com) if you have any questions.
-
-Welcome to join the SimAI community chat groups, with the DingTalk group on the left and the WeChat group on the right.
-
-<div style="display: flex; justify-content: flex-start; align-items: center; gap: 20px; margin-left: 20px;">
-    <img src="./docs/images/simai_dingtalk.jpg" alt="SimAI DingTalk" style="width: 300px; height: auto;">
-    <img src="./docs/images/simai_wechat.jpeg" alt="SimAI WeChat" style="width: 300px; height: auto;">
-</div>
+DynAI is released under the [MIT License](./LICENSE). All upstream licenses, copyright headers, and notices are preserved in their respective directories and summarized in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).

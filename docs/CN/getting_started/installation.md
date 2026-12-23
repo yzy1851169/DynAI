@@ -1,4 +1,4 @@
-# SimAI 安装指南
+# DynAI 安装指南
 
 > [English Version](../../getting_started/installation.md)
 
@@ -8,7 +8,7 @@
 |---|---|---|
 | 操作系统 | Linux (Ubuntu 20.04+) | 在 Ubuntu 20.04/22.04 上测试通过 |
 | GCC/G++ | 9.4.0+ | 需要 C++17 支持 |
-| Python3 | 3.8+ | 用于拓扑生成脚本 |
+| Python3 | 3.10+ | 用于拓扑生成与 HBF/DataFlow 工具链 |
 | CMake | 3.14+ | ns3 构建使用 |
 | GPU/CUDA | **不需要** | 仿真只需 CPU |
 | ninja | **不能安装** | ns3 构建与 ninja 冲突 |
@@ -22,8 +22,8 @@
 
 ```bash
 # 本仓库已直接内联 ns-3-alibabacloud、SimCCL、aicb，克隆后无需执行 git submodule update。
-git clone <your-repo-url>
-cd SimAI-release/
+git clone https://github.com/yzy1851169/DynAI.git
+cd DynAI/
 ```
 
 ## 编译 SimAI-Analytical
@@ -73,7 +73,7 @@ export MPI_BIN_PATH=/usr/lib64/openmpi/bin/mpic++
 docker exec -it <container_name> bash
 
 # 容器内：编译 ns3 模式
-cd /path/to/SimAI
+cd /path/to/DynAI
 ./scripts/build.sh -c ns3
 
 # 验证
@@ -105,8 +105,11 @@ python3 ./astra-sim-alibabacloud/inputs/topo/gen_Topo_Template.py \
 
 # 预期：仿真完成，生成 ncclFlowModel_EndToEnd.csv
 ls ncclFlowModel_EndToEnd.csv
+
+# 运行核心 Python 单元测试
+pytest scripts/hbf/tests/ -q
 ```
 
 ---
 
-> 最后编辑：2026-06-25
+> 最后编辑：2026-12-23

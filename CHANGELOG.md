@@ -1,6 +1,30 @@
 # Changelog
 
-All notable changes in this open-source SimAI distribution are documented in this file.
+All notable changes to **DynAI** are documented in this file.
+
+## [v0.2.0] - 2026-12-23
+
+Rebranded as **DynAI** with standalone bilingual documentation, `.gitattributes`, `CITATION.cff`, and the latest 4-D DataFlow, prefix KV cache, and branch-gating updates.
+
+### Added
+- **Two-Branch Contract & Fail-Closed Branch Gate (`scripts/hbf/engine/branch_gate.py`)**:
+  - Strictly separates the active high-fidelity `dataflow` branch from frozen `legacy` entrypoints (`scripts/hbf/legacy/`).
+  - Unified schema-v1 DataFlow emitter and fail-closed validation on missing `dataflow_dir` or approximate scheduler fallbacks.
+- **4-D DataFlow Pipeline & Heterogeneous Execution (`scripts/hbf/engine/{four_d_input,heterogeneous_dataflow,dynamic_trace_provider,workload_registry}.py`, `scripts/hbf/dse/generate_dataflow_4d.py`)**:
+  - Activated 4-D DataFlow asset generation (`generate_dataflow_4d.py`, `generate_formal_4d_v1_shards.py`) and unified `WorkloadRegistry`.
+  - Unified sparse-attention `page_tokens` granularity contract with disjoint shared-prefix vs. private-suffix page namespaces.
+- **Bounded Session Prefix KV Cache (`scripts/hbf/engine/prefix_cache.py`)**:
+  - Added bounded LRU `PrefixKVCache` with active-request pinning, eviction, and block-aligned `prefix_id` / `prefix_keys` identity.
+  - Integrated prefix-aware KV accounting into `vllm_cb_scheduler.py` and `pd_disagg_scheduler.py` (requested vs. realized hits, recompute tokens, evictions, and resident blocks).
+- **Standalone Open-Source Project Packaging**:
+  - Rewrote root `README.md` and `README_CN.md` for DynAI; removed unmaintained `README.ja.md` and upstream community QR assets.
+  - Added `.gitattributes` (`linguist-vendored` for vendored upstream trees) and `CITATION.cff`.
+
+### Changed
+- Updated `docs/configuration/dataflow-schema.md`, `docs/CN/configuration/dataflow-schema.md`, `docs/configuration/hbf-model.md`, and `scripts/hbf/README.md` to document the two-branch contract, 4-D DataFlow path, prefix cache accounting, and sparse page contracts.
+- Updated `docs/getting_started/installation.md` and `docs/CN/getting_started/installation.md` for DynAI.
+
+---
 
 ## [v0.1.0] - Initial Public Release
 
